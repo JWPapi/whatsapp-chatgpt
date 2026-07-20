@@ -593,3 +593,11 @@ MigrationBackup/
 .DS_Store
 .aider*
 .vercel
+
+# Multi-instance transcription deploy (see DEPLOY-NETCUP.md)
+sessions/
+.env.shared
+.env.jw-private
+.env.jw-business
+.env.kd-private
+.env.kd-business

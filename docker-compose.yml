@@ -1,14 +1,65 @@
+# 4 transcription-only WhatsApp bots on a single VPS.
+#
+# All four run the SAME image (built once from jw-private) but each has its own
+# WhatsApp session directory and its own phone number, so they must never
+# share a .wwebjs_auth mount — that corrupts sessions and forces QR rescans.
+#
+# Build once, then start all four:
+#   docker compose build jw-private
+#   docker compose up -d
+#
+# First run needs a QR scan per bot:
+#   docker compose logs -f jw-private   # scan, then ctrl-C and repeat for the rest
+
+x-bot: &bot
+  image: whatsapp-bot:latest
+  # build lives on EVERY service, not just one. With a single shared image tag
+  # the layer cache makes repeat builds near-instant, and it means
+  # `docker compose build <any-bot>` actually rebuilds instead of silently
+  # reporting "No services to build".
+  build: .
+  restart: unless-stopped
+  stdin_open: true
+  tty: true
+  # 512m is a cap, not an allocation — measured usage is 0. Costs no RAM.
+  shm_size: '512m'
+  environment:
+    - PUPPETEER_CACHE_DIR=/app/.cache/puppeteer
+  # Hard cap per instance. A single leaking Chromium gets OOM-killed and
+  # restarted instead of dragging the other three down with it.
+  mem_limit: 1800m
+  # Without this, 4 containers' json logs grow unbounded on a 160GB disk.
+  logging:
+    driver: json-file
+    options:
+      max-size: '10m'
+      max-file: '3'
+
 services:
-  whatsapp-bot:
-    build: .
-    container_name: whatsapp-bot
-    restart: unless-stopped
-    shm_size: '512m'
-    stdin_open: true
-    tty: true
-    env_file:
-      - .env
-    environment:
-      - PUPPETEER_CACHE_DIR=/app/.cache/puppeteer
+  jw-private:
+    <<: *bot
+    container_name: wa-jw-private
+    env_file: [.env.shared, .env.jw-private]
     volumes:
-      - ./.wwebjs_auth:/app/.wwebjs_auth
+      - ./sessions/jw-private:/app/.wwebjs_auth
+
+  jw-business:
+    <<: *bot
+    container_name: wa-jw-business
+    env_file: [.env.shared, .env.jw-business]
+    volumes:
+      - ./sessions/jw-business:/app/.wwebjs_auth
+
+  kd-private:
+    <<: *bot
+    container_name: wa-kd-private
+    env_file: [.env.shared, .env.kd-private]
+    volumes:
+      - ./sessions/kd-private:/app/.wwebjs_auth
+
+  kd-business:
+    <<: *bot
+    container_name: wa-kd-business
+    env_file: [.env.shared, .env.kd-business]
+    volumes:
+      - ./sessions/kd-business:/app/.wwebjs_auth
