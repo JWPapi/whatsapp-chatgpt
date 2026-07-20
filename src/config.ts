@@ -15,15 +15,8 @@ function getEnvBooleanWithDefault(key: string, defaultValue: boolean): boolean {
 const config: Config = {
   groupchatsEnabled: getEnvBooleanWithDefault('GROUPCHATS_ENABLED', false),
 
+  // Any value other than 'disabled' enables Whisper transcription.
   transcriptionMode: process.env.TRANSCRIPTION_MODE,
-
-  agentPrefix: process.env.AGENT_PREFIX || 'jarvis',
-  agentEnabled: getEnvBooleanWithDefault('AGENT_ENABLED', true),
-
-  // Document generation
-  documentGenerationEnabled: getEnvBooleanWithDefault('DOCUMENT_GENERATION_ENABLED', true),
-  documentSizeThresholdBytes: parseInt(process.env.DOCUMENT_SIZE_THRESHOLD_BYTES || '5242880'),
-  vercelBlobToken: process.env.BLOB_READ_WRITE_TOKEN || '',
 }
 
 export default config

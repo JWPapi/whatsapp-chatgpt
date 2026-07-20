@@ -1,128 +1,111 @@
 /**
- * Message Dispatcher - Routes incoming WhatsApp messages to the agent
+ * Message handler — transcribes incoming voice notes with Whisper.
  *
  * Flow:
- * 1. Timestamp/group validation
- * 2. Media handling (audio transcription)
- * 3. Prefixed messages (ag/jarvis) → agent directly
- * 4. Non-prefixed → agent evaluateMessage() (cheap Sonnet gate)
+ * 1. Ignore messages older than bot startup
+ * 2. Ignore group chats unless enabled
+ * 3. Transcribe audio media, reply with the text
+ *
+ * Anything that isn't audio is ignored outright.
  */
 
-import { startsWithIgnoreCase, safeReply, getChatId } from '../utils.js'
 import config from '../config.js'
 import * as cli from '../cli/ui.js'
+import { safeReply, chunkMessage } from '../utils.js'
 import { transcribeOpenAI } from '../providers/openai.js'
 import { botReadyTimestamp } from '../index.js'
-import { handleMessage, activateSession, isSessionActive, consumeSessionMessage } from '../agent.js'
 import type { Message } from '../types.js'
 
-// ============================================================================
-// Media Handling
-// ============================================================================
+const GROUP_SUFFIX = '@g.us'
 
 /**
- * Transcribe audio message. Returns the transcribed text or null.
+ * WhatsApp Web 2.3000.1043xxx (rolled out ~Jul 14 2026) renamed the
+ * serialized-message-id field from `_serialized` to `$1`. Every published
+ * whatsapp-web.js (incl. latest 1.34.7) still reads `id._serialized`, so it
+ * passes `undefined` into `window.Store.Msg.get()` and downloadMedia() throws
+ * a minified `r`. Upstream: issue #201830, PRs #201832/#201840/#201848 —
+ * all open, none released.
+ *
+ * Restoring the field on the way in fixes every library call that depends on
+ * it, not just downloadMedia. We prefer `$1` (the exact original value) and
+ * fall back to reconstructing from the unrenamed parts — `fromMe`, `remote`
+ * and `id` survived minification — which is the workaround confirmed working
+ * in #201830 and keeps us alive through a future rename to `$2`.
+ *
+ * Remove once upstream ships a release that understands the new field.
  */
-async function transcribeAudio(message: Message): Promise<string | null> {
-  if (!message.hasMedia) return null
+function restoreSerializedId(message: Message): void {
+  const id = message?.id as unknown as Record<string, unknown> | undefined
+  if (!id || typeof id._serialized === 'string') return
 
-  const media = await message.downloadMedia()
-
-  if (!media || !media.mimetype.startsWith('audio/')) {
-    cli.print('[Message] Received non-audio media, ignoring')
-    return null
+  if (typeof id.$1 === 'string') {
+    id._serialized = id.$1
+  } else if (typeof id.fromMe === 'boolean' && id.remote && id.id) {
+    id._serialized = `${id.fromMe}_${id.remote}_${id.id}`
   }
-
-  if (config.transcriptionMode === 'disabled') {
-    cli.print('[Transcription] Voice transcription is disabled')
-    return null
-  }
-
-  const mediaBuffer = Buffer.from(media.data, 'base64')
-  cli.print(`[Transcription] Transcribing audio with "${config.transcriptionMode}"...`)
-
-  const res = await transcribeOpenAI(mediaBuffer)
-  const { text: transcribedText, language } = res || {}
-
-  if (!transcribedText) {
-    await safeReply(message, "I couldn't understand what you said.")
-    return null
-  }
-
-  cli.print(`[Transcription] Result: ${transcribedText} (${language || 'unknown'})`)
-  await safeReply(message, `🎤 ${transcribedText}`)
-  return transcribedText
 }
 
-// ============================================================================
-// Main Message Handler
-// ============================================================================
-
 async function handleIncomingMessage(message: Message): Promise<void> {
-  const messageString = message.body
+  // Tracks how far we got, so a throw from inside the WhatsApp Web bundle
+  // (which surfaces as a minified one-letter message) can be located.
+  let step = 'entry'
+  try {
+    await handle(message, s => {
+      step = s
+    })
+  } catch (err) {
+    console.error(`[Message] threw at step "${step}": ${(err as Error).message}`)
+    throw err
+  }
+}
 
-  cli.print(
-    `[Message] From ${message.from?.slice(-4) || 'unknown'}: "${messageString?.substring(0, 50) || '[empty]'}"`,
-  )
+async function handle(message: Message, mark: (s: string) => void): Promise<void> {
+  mark('restore-id')
+  restoreSerializedId(message)
 
-  // 1. Validate timestamp
-  if (message.timestamp != null && botReadyTimestamp != null) {
-    const messageTime = new Date(message.timestamp * 1000)
-    if (messageTime < botReadyTimestamp) {
-      cli.print(`[Message] Ignoring old message: ${messageString || '[Media]'}`)
-      return
-    }
-  } else if (botReadyTimestamp == null) {
-    cli.print(`[Message] Bot not ready, ignoring: ${messageString || '[Media]'}`)
+  // 1. Drop anything that predates startup, and anything arriving before ready
+  mark('ready-check')
+  if (botReadyTimestamp == null) return
+  mark('timestamp')
+  if (message.timestamp != null && new Date(message.timestamp * 1000) < botReadyTimestamp) {
     return
   }
 
-  // 2. Filter group chats if disabled
-  const chat = await message.getChat()
-  if (chat.isGroup && !config.groupchatsEnabled) {
-    cli.print(`[Message] Ignoring group chat: ${chat.name}`)
+  // 2. Group filter, derived from the JID rather than getChat(). getChat() is a
+  // round-trip into the WhatsApp Web bundle and throws on @lid-addressed chats,
+  // which took out every message on the newly-linked accounts.
+  mark('group-filter')
+  if (!config.groupchatsEnabled && (message.from || '').endsWith(GROUP_SUFFIX)) {
     return
   }
 
-  const chatId = chat.id._serialized
+  // 3. Audio only — everything else is not our business
+  mark('hasMedia')
+  if (!message.hasMedia) return
 
-  // 3. Handle audio messages — transcribe, then route through same logic as text
-  let textToProcess = messageString
-  if (message.hasMedia) {
-    const transcribed = await transcribeAudio(message)
-    if (!transcribed) return
-    textToProcess = transcribed
-  }
-
-  if (!textToProcess?.trim()) return
-
-  // 4. Check for agent prefix (ag/jarvis) — activate session + handle
-  if (startsWithIgnoreCase(textToProcess, config.agentPrefix)) {
-    const prompt = textToProcess.substring(config.agentPrefix.length + 1).trim()
-    activateSession(chatId)
-    if (prompt) {
-      await handleMessage(message, prompt, chatId)
-    } else {
-      await safeReply(message, "Hey! I'm listening. What can I help you with?")
-    }
+  if (config.transcriptionMode === 'disabled') {
+    cli.print('[Transcription] Disabled, ignoring audio')
     return
   }
 
-  if (startsWithIgnoreCase(textToProcess, 'jarvis')) {
-    const prompt = textToProcess.substring('jarvis'.length + 1).trim()
-    activateSession(chatId)
-    if (prompt) {
-      await handleMessage(message, prompt, chatId)
-    } else {
-      await safeReply(message, "Hey! I'm listening. What can I help you with?")
-    }
+  mark('downloadMedia')
+  const media = await message.downloadMedia()
+  if (!media || !media.mimetype.startsWith('audio/')) return
+
+  const audio = Buffer.from(media.data, 'base64')
+  cli.print(`[Transcription] Transcribing ${(audio.length / 1024).toFixed(1)}KB audio...`)
+
+  const { text } = await transcribeOpenAI(audio)
+
+  if (!text) {
+    await safeReply(message, "I couldn't understand what you said.")
     return
   }
 
-  // 5. Non-prefixed messages → respond only if session is active
-  if (isSessionActive(chatId)) {
-    consumeSessionMessage(chatId)
-    await handleMessage(message, textToProcess, chatId)
+  cli.print(`[Transcription] Result: ${text}`)
+
+  for (const chunk of chunkMessage(`🎤 ${text}`)) {
+    await safeReply(message, chunk)
   }
 }
 

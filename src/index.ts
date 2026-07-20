@@ -4,7 +4,6 @@ import { Client, Events, LocalAuth } from 'whatsapp-web.js'
 import constants from './constants.js'
 import * as cli from './cli/ui.js'
 import { handleIncomingMessage } from './handlers/message.js'
-import { logAvailableFeatures } from './agent.js'
 
 // Global error handlers to prevent crashes from whatsapp-web.js internal errors
 process.on('unhandledRejection', (reason: unknown) => {
@@ -77,31 +76,7 @@ const start = async (): Promise<void> => {
     })
 
     client.on(Events.AUTHENTICATED, () => {
-      console.log('[DEBUG] AUTHENTICATED event fired')
       cli.printAuthenticated()
-
-      // Debug: periodically check what the browser page looks like
-      const debugInterval = setInterval(async () => {
-        try {
-          const page = (client as any).pupPage
-          if (!page) {
-            console.log('[DEBUG] No pupPage yet')
-            return
-          }
-          const url = page.url()
-          const title = await page.title()
-          const html = await page.evaluate(() => document.body?.innerHTML?.substring(0, 500) || 'no body')
-          const errors = await page.evaluate(() => (window as any).__whatsappErrors || 'none')
-          console.log(`[DEBUG] Page URL: ${url}`)
-          console.log(`[DEBUG] Page title: ${title}`)
-          console.log(`[DEBUG] Page HTML: ${html}`)
-          console.log(`[DEBUG] Errors: ${JSON.stringify(errors)}`)
-        } catch (e: any) {
-          console.log(`[DEBUG] Page check error: ${e.message}`)
-        }
-      }, 5000)
-
-      client.on(Events.READY, () => clearInterval(debugInterval))
     })
 
     client.on(Events.AUTHENTICATION_FAILURE, () => {
@@ -116,7 +91,12 @@ const start = async (): Promise<void> => {
     client.on(Events.READY, () => {
       console.log('[DEBUG] READY event fired')
       cli.printOutro()
-      logAvailableFeatures()
+
+      if (!process.env.OPENAI_API_KEY) {
+        cli.print('[Startup] WARNING: OPENAI_API_KEY missing — transcription will fail')
+      } else {
+        cli.print('[Startup] Transcription (Whisper) ready')
+      }
 
       botReadyTimestamp = new Date()
 
@@ -133,6 +113,7 @@ const start = async (): Promise<void> => {
       } catch (error) {
         const err = error as Error
         console.error('[MESSAGE_RECEIVED] Error handling message:', err.message)
+        console.error('[MESSAGE_RECEIVED] Stack:', err.stack)
       }
     })
 
@@ -146,6 +127,28 @@ const start = async (): Promise<void> => {
       } catch (error) {
         const err = error as Error
         console.error('[MESSAGE_CREATE] Error handling message:', err.message)
+        console.error('[MESSAGE_CREATE] Stack:', err.stack)
+        try {
+          console.error(
+            '[MESSAGE_CREATE] Context:',
+            JSON.stringify({
+              from: message?.from,
+              to: (message as any)?.to,
+              fromMe: message?.fromMe,
+              hasMedia: message?.hasMedia,
+              type: (message as any)?.type,
+              deviceType: (message as any)?.deviceType,
+              hasBody: Boolean(message?.body),
+              // Leading upstream hypothesis: WhatsApp renamed the message-id
+              // field, so `id._serialized` (used by downloadMedia) is undefined.
+              idKeys: message?.id ? Object.keys(message.id as object) : null,
+              idSerialized: (message?.id as any)?._serialized ?? null,
+              idRaw: JSON.stringify(message?.id ?? null).slice(0, 200),
+            }),
+          )
+        } catch (ctxErr) {
+          console.error('[MESSAGE_CREATE] Context unavailable:', (ctxErr as Error).message)
+        }
       }
     })
 
