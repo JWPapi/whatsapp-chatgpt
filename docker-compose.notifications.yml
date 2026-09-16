@@ -1,11 +1,27 @@
-# Enable only the business instance, without exposing the API to the internet.
-# docker compose -f docker-compose.yml -f docker-compose.notifications.yml up -d jw-business
+# Enables the authenticated HTTP API (notifications + live message search) on
+# the jw bots, bound to loopback so it is never reachable from the internet.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.notifications.yml up -d jw-business jw-private
+#
+# Search hits WhatsApp's own index inside the running session, so each bot
+# answers for its own number — hence one port per bot.
 services:
   jw-business:
     environment:
       - PUPPETEER_CACHE_DIR=/app/.cache/puppeteer
+      - ARCHIVE_DB=/app/archive/messages.db
       - NOTIFICATION_API_HOST=0.0.0.0
     ports:
       - '127.0.0.1:8787:8787'
     volumes:
       - ./notification-data/jw-business:/app/notification-data
+
+  jw-private:
+    environment:
+      - PUPPETEER_CACHE_DIR=/app/.cache/puppeteer
+      - ARCHIVE_DB=/app/archive/messages.db
+      - NOTIFICATION_API_HOST=0.0.0.0
+    ports:
+      - '127.0.0.1:8788:8787'
+    volumes:
+      - ./notification-data/jw-private:/app/notification-data

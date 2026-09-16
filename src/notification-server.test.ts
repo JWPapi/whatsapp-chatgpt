@@ -18,6 +18,7 @@ test('authenticated, scoped, persistent and duplicate-safe notification delivery
     const server = createNotificationServer({
       client: {
         getChats: async () => [{ isGroup: true, name: 'Team', id: { _serialized: '123@g.us' } }],
+        searchMessages: async () => [],
         sendMessage: async id => {
           sent.push(id)
           if (fail) throw new Error('Connection lost')
@@ -82,4 +83,74 @@ test('authenticated, scoped, persistent and duplicate-safe notification delivery
   const count = sent.length
   assert.equal((await restarted.post(uncertain)).status, 409)
   assert.equal(sent.length, count)
+})
+
+test('search is authenticated, validated, and refuses a disconnected session', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'wa-notifications-'))
+  t.after(() => rm(directory, { recursive: true, force: true }))
+  const calls: Array<{ query: string; options: unknown }> = []
+  let ready = true
+
+  const server = createNotificationServer({
+    client: {
+      getChats: async () => [],
+      sendMessage: async () => ({ id: 'x' }),
+      searchMessages: async (query, options) => {
+        calls.push({ query, options })
+        return [
+          {
+            id: 'false_49@c.us_A',
+            ts: 1789000000,
+            chat: 'Rene',
+            chatId: '49@c.us',
+            from: '49@c.us',
+            fromMe: false,
+            type: 'chat',
+            body: 'the invoice is paid',
+          },
+        ]
+      },
+    },
+    ready: () => ready,
+    token,
+    routes: { outreach: [], 'first-lead': [] },
+    journalDirectory: directory,
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise(resolve => server.close(() => resolve(undefined))))
+  const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+  const auth = { authorization: `Bearer ${token}` }
+
+  assert.equal((await fetch(`${base}/search?q=invoice`)).status, 401, 'must require the token')
+
+  const ok = await fetch(`${base}/search?q=invoice&limit=5&chat=49@c.us`, { headers: auth })
+  assert.equal(ok.status, 200)
+  assert.deepEqual((await ok.json()) as unknown, [
+    {
+      id: 'false_49@c.us_A',
+      ts: 1789000000,
+      chat: 'Rene',
+      chatId: '49@c.us',
+      from: '49@c.us',
+      fromMe: false,
+      type: 'chat',
+      body: 'the invoice is paid',
+    },
+  ])
+  assert.deepEqual(calls, [{ query: 'invoice', options: { limit: 5, chatId: '49@c.us' } }])
+
+  // An absent limit must not reach the page as undefined — Store.Msg.search
+  // returns nothing at all when the count argument is missing.
+  await fetch(`${base}/search?q=invoice`, { headers: auth })
+  assert.deepEqual(calls[1].options, { limit: 20, chatId: undefined })
+
+  assert.equal((await fetch(`${base}/search?q=`, { headers: auth })).status, 400, 'empty query')
+  assert.equal(
+    (await fetch(`${base}/search?q=hi&limit=9999`, { headers: auth })).status,
+    400,
+    'limit must be capped so one call cannot serialize the whole history',
+  )
+
+  ready = false
+  assert.equal((await fetch(`${base}/search?q=invoice`, { headers: auth })).status, 503)
 })

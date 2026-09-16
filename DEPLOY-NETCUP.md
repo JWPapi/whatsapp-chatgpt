@@ -150,6 +150,30 @@ has no live code until it restarts.
     # from the dev machine: rsync (see step 3 above), then on the server:
     docker compose build jw-private && docker compose up -d
 
+## Searching WhatsApp
+
+`GET /search?q=&limit=&chat=` on each jw bot's authenticated API asks WhatsApp's
+own message index *inside the running session*, so results are as current as the
+phone is and nothing is copied on the way. One port per bot, because each answers
+only for its own number:
+
+    ./wa-search.sh "invoice"                 # jw-business, 127.0.0.1:8787
+    ./wa-search.sh -a jw-private "danke" 500 # jw-private,  127.0.0.1:8788
+    ./wa-search.sh -c 49123@c.us "invoice"   # one chat
+    ./wa-search.sh -j "invoice"              # raw JSON
+
+Reach is whatever the linked device has synced — measured back to Jan 2023, and it
+includes voice notes the bot transcribed. No paging: WhatsApp's own overlaps (page 1
+of a 2-row page returns 3 rows, both of page 0's included), but a single request
+returns the complete match set when the limit is high enough. Cap is 500; if you hit
+it, raise the limit or narrow with `-c`.
+
+Results are projected inside the page rather than through `client.searchMessages()`,
+which maps every hit with `WWebJS.getMessageModel` — that serializes the whole
+message and is what breaks on current @lid chats. On a media message `body` holds
+the base64 payload, so only `chat`-type messages return `body`; everything else
+returns its `caption`.
+
 ## Searchable message archive
 
 The jw bots append every message they see to `archive/messages.db` (SQLite, WAL,

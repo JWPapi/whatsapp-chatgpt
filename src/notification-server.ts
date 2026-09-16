@@ -21,10 +21,32 @@ const requestSchema = z.discriminatedUnion('route', [
     .strict(),
 ])
 
+export type SearchHit = {
+  id: string | null
+  ts: number | null
+  chat: string | null
+  chatId: string | null
+  from: string | null
+  fromMe: boolean
+  type: string | null
+  body: string | null
+}
+
 type NotificationClient = {
   getChats(): Promise<Array<{ isGroup: boolean; name: string; id: { _serialized: string } }>>
   sendMessage(chatId: string, text: string, options: { sendSeen: false }): Promise<unknown>
+  searchMessages(query: string, options: { limit: number; chatId?: string }): Promise<SearchHit[]>
 }
+
+// No `page`: WhatsApp's own pagination overlaps — asking for page 1 of a
+// 2-result page returns 3 rows including both from page 0 — but page 0 with a
+// large enough limit returns the complete result set anyway (46 of 46 matches
+// reaching back to 2023, in 50ms). A bigger limit is the honest knob.
+const searchSchema = z.object({
+  q: z.string().min(1).max(200),
+  limit: z.coerce.number().int().min(1).max(500).default(20),
+  chat: z.string().max(100).optional(),
+})
 
 class HttpError extends Error {
   constructor(public status: number, message: string) {
@@ -149,6 +171,15 @@ export function createNotificationServer(options: {
         )
         return
       }
+      if (req.method === 'GET' && (req.url ?? '').startsWith('/search?')) {
+        if (!options.ready()) throw new HttpError(503, 'WhatsApp is disconnected')
+        const params = new URL(req.url ?? '', 'http://localhost').searchParams
+        const parsed = searchSchema.safeParse(Object.fromEntries(params))
+        if (!parsed.success) throw new HttpError(400, 'Invalid search')
+        const { q, limit, chat } = parsed.data
+        reply(200, await options.client.searchMessages(q, { limit, chatId: chat }))
+        return
+      }
       if (req.method !== 'POST' || req.url !== '/notifications')
         throw new HttpError(404, 'Not found')
       const parsed = requestSchema.safeParse(await readBody(req))
@@ -190,6 +221,51 @@ export function startNotificationServer(client: Client, ready: () => boolean) {
         if (!client.pupPage) throw new Error('WhatsApp browser is unavailable')
         await client.pupPage.evaluate(restoreNotificationMessageKey)
         return client.sendMessage(chatId, text, { ...options, waitUntilMsgSent: true })
+      },
+      // Queries WhatsApp's own index in the live session, so results are as
+      // current as the phone is. Projected in the page rather than through
+      // client.searchMessages(), which maps every hit with WWebJS.getMessageModel
+      // — that serializes the whole message and is exactly what breaks on the
+      // current @lid chats and renamed id fields. We only need six fields.
+      searchMessages: async (query, { limit, chatId }) => {
+        if (!client.pupPage) throw new Error('WhatsApp browser is unavailable')
+        return client.pupPage.evaluate(
+          async (q: string, n: number, remote?: string) => {
+            const store = (globalThis as any).Store
+            const { messages } = await store.Msg.search(q, 0, n, remote)
+            // On a media message `body` holds the base64 payload and the
+            // human text lives in `caption` — returning body blindly floods
+            // results with megabytes of image data.
+            const text = (m: any) => (m?.type === 'chat' ? (m?.body ?? null) : (m?.caption ?? null))
+            return (messages ?? []).map((m: any) => {
+              const id = m?.id ?? {}
+              const chatJid =
+                id.remote?._serialized ?? id.remote ?? m?.from?._serialized ?? m?.from ?? null
+              let name: string | null = null
+              try {
+                const chat = chatJid ? store.Chat.get(chatJid) : null
+                name = chat?.formattedTitle ?? chat?.name ?? null
+              } catch {
+                name = null
+              }
+              return {
+                id: id._serialized ?? id.$1 ?? null,
+                ts: m?.t ?? null,
+                chat: name,
+                chatId: typeof chatJid === 'string' ? chatJid : null,
+                from: id.fromMe
+                  ? 'me'
+                  : (m?.author?._serialized ?? m?.author ?? m?.from?.user ?? null),
+                fromMe: Boolean(id.fromMe),
+                type: m?.type ?? null,
+                body: text(m),
+              }
+            })
+          },
+          query,
+          limit,
+          chatId,
+        )
       },
       getChats: async () => {
         try {
