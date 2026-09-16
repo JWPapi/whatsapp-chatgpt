@@ -34,7 +34,7 @@ importers:
         version: 0.12.0
       vite-node:
         specifier: ^1.6.0
-        version: 1.6.1(@types/node@20.19.30)
+        version: 1.6.1(@types/node@22.20.3)
       whatsapp-web.js:
         specifier: ^1.34.6
         version: 1.34.6(typescript@5.9.3)
@@ -43,8 +43,8 @@ importers:
         version: 3.25.76
     devDependencies:
       '@types/node':
-        specifier: ^20.10.0
-        version: 20.19.30
+        specifier: ^22.20.3
+        version: 22.20.3
       '@types/qrcode-terminal':
         specifier: ^0.12.2
         version: 0.12.2
@@ -366,6 +366,9 @@ packages:
 
   '@types/node@20.19.30':
     resolution: {integrity: sha512-WJtwWJu7UdlvzEAUm484QNg5eAoq5QR08KDNx7g45Usrs2NtOPiX8ugDqmKdXkyL03rBqU5dYNYVQetEpBHq2g==}
+
+  '@types/node@22.20.3':
+    resolution: {integrity: sha512-DZmzkmwHzXrLPAXPyKNDzlIwMMUZCVacoD25ywdy5YTKGbOx/2ld+Q38Im2zJ0vBuZP5Prd3VZutKZyXwkOS8A==}
 
   '@types/qrcode-terminal@0.12.2':
     resolution: {integrity: sha512-v+RcIEJ+Uhd6ygSQ0u5YYY7ZM+la7GgPbs0V/7l/kFs2uO4S8BcIUEMoP7za4DNIqNnUD5npf0A/7kBhrCKG5Q==}
@@ -1517,6 +1520,10 @@ snapshots:
     dependencies:
       undici-types: 6.21.0
 
+  '@types/node@22.20.3':
+    dependencies:
+      undici-types: 6.21.0
+
   '@types/qrcode-terminal@0.12.2': {}
 
   '@types/yauzl@2.10.3':
@@ -2494,13 +2501,13 @@ snapshots:
   util-deprecate@1.0.2:
     optional: true
 
-  vite-node@1.6.1(@types/node@20.19.30):
+  vite-node@1.6.1(@types/node@22.20.3):
     dependencies:
       cac: 6.7.14
       debug: 4.4.0
       pathe: 1.1.2
       picocolors: 1.1.1
-      vite: 5.4.20(@types/node@20.19.30)
+      vite: 5.4.20(@types/node@22.20.3)
     transitivePeerDependencies:
       - '@types/node'
       - less
@@ -2512,13 +2519,13 @@ snapshots:
       - supports-color
       - terser
 
-  vite@5.4.20(@types/node@20.19.30):
+  vite@5.4.20(@types/node@22.20.3):
     dependencies:
       esbuild: 0.21.5
       postcss: 8.5.3
       rollup: 4.40.0
     optionalDependencies:
-      '@types/node': 20.19.30
+      '@types/node': 22.20.3
       fsevents: 2.3.3
 
   web-streams-polyfill@4.0.0-beta.3: {}

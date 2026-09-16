@@ -14,7 +14,14 @@ import * as cli from '../cli/ui.js'
 import { safeReply, chunkMessage } from '../utils.js'
 import { transcribeOpenAI } from '../providers/openai.js'
 import { botReadyTimestamp } from '../index.js'
+import { openArchive, safeArchive, type Archive } from '../archive.js'
 import type { Message } from '../types.js'
+
+// Off unless ARCHIVE_DB is set, so the kd-* bots on the same image never
+// archive messages that are not ours to keep.
+const archive: Archive | null = process.env.ARCHIVE_DB
+  ? safeArchive(openArchive(process.env.ARCHIVE_DB, process.env.ENVIRONMENT ?? 'unknown'))
+  : null
 
 const GROUP_SUFFIX = '@g.us'
 
@@ -63,6 +70,12 @@ async function handle(message: Message, mark: (s: string) => void): Promise<void
   mark('restore-id')
   restoreSerializedId(message)
 
+  // Archive before every filter below. Those filters decide what is worth
+  // transcribing and replying to; the archive wants the lot, including the
+  // history WhatsApp replays on reconnect (it dedupes on message id).
+  mark('archive')
+  archive?.record(message)
+
   // 1. Drop anything that predates startup, and anything arriving before ready
   mark('ready-check')
   if (botReadyTimestamp == null) return
@@ -110,6 +123,8 @@ async function handle(message: Message, mark: (s: string) => void): Promise<void
   }
 
   cli.print(`[Transcription] Result: ${text}`)
+  // Makes voice notes searchable by what was said in them.
+  archive?.attachTranscript((message.id as any)?._serialized, text)
 
   for (const chunk of chunkMessage(`🎤 ${text}`)) {
     await safeReply(message, chunk)

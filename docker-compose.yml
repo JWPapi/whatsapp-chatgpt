@@ -40,15 +40,31 @@ services:
     <<: *bot
     container_name: wa-jw-private
     env_file: [.env.shared, .env.jw-private]
+    environment:
+      - PUPPETEER_CACHE_DIR=/app/.cache/puppeteer
+      # Set only for the jw bots: the kd instances run this same image and
+      # their messages are not ours to archive.
+      - ARCHIVE_DB=/app/archive/messages.db
     volumes:
       - ./sessions/jw-private:/app/.wwebjs_auth
+      # One shared file, WAL mode. The source tree is COPYed in at build time,
+      # so the archive has to be a mount or every rebuild would drop it.
+      - ./archive:/app/archive
 
   jw-business:
     <<: *bot
     container_name: wa-jw-business
     env_file: [.env.shared, .env.jw-business]
+    environment:
+      - PUPPETEER_CACHE_DIR=/app/.cache/puppeteer
+      # Set only for the jw bots: the kd instances run this same image and
+      # their messages are not ours to archive.
+      - ARCHIVE_DB=/app/archive/messages.db
     volumes:
       - ./sessions/jw-business:/app/.wwebjs_auth
+      # One shared file, WAL mode. The source tree is COPYed in at build time,
+      # so the archive has to be a mount or every rebuild would drop it.
+      - ./archive:/app/archive
 
   kd-private:
     <<: *bot
