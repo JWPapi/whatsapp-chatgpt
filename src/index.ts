@@ -164,6 +164,31 @@ const start = async (): Promise<void> => {
     })
 
     client.initialize().catch(console.error)
+
+    // whatsapp-web.js 1.34.6 only ever emits AUTHENTICATED/READY from AuthStore's
+    // `change:hasSynced` event. Since WhatsApp Web 2.3000.1047xxx the flag is
+    // already true by the time the library attaches that listener, so the event
+    // never fires and the bot sits at "Opening session..." forever with a healthy,
+    // connected page. Fire the binding ourselves when we see that state.
+    // ponytail: polling nudge, drop it when upstream fixes the race.
+    const nudge = setInterval(async () => {
+      if (ready) return clearInterval(nudge)
+      const page = (client as any).pupPage
+      if (!page) return
+      const stuck = await page
+        .evaluate(
+          () =>
+            typeof (window as any).onAppStateHasSyncedEvent === 'function' &&
+            (window as any).AuthStore?.AppState?.hasSynced === true,
+        )
+        .catch(() => false)
+      if (!stuck) return
+      clearInterval(nudge)
+      console.log('[Startup] hasSynced already true, firing onAppStateHasSyncedEvent manually')
+      page.evaluate(() => (window as any).onAppStateHasSyncedEvent()).catch((e: Error) => {
+        console.error('[Startup] manual sync nudge failed:', e.message)
+      })
+    }, 60_000)
   } catch (error) {
     console.error('Error initializing WhatsApp client:', error)
     cli.printOutro()
