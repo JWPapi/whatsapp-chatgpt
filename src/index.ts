@@ -262,7 +262,12 @@ const start = async (): Promise<void> => {
       )
 
       if (missing === TIMED_OUT) {
-        if (++hungChecks < 3) return
+        // A slow attach blocks these probes for as long as it runs — jw-private
+        // was measured unresponsive for 4 minutes and then finished normally —
+        // and a wedged connection looks exactly the same from here. Ten minutes
+        // is well past the worst attach observed, so exiting is safe by then;
+        // anything tighter restarts bots that were about to come up fine.
+        if (++hungChecks < 10) return
         console.error('[Watchdog] puppeteer connection wedged; exiting for a clean restart')
         process.exit(1)
       }
