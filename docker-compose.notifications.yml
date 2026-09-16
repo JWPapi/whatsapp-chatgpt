@@ -9,7 +9,6 @@ services:
   jw-business:
     environment:
       - PUPPETEER_CACHE_DIR=/app/.cache/puppeteer
-      - ARCHIVE_DB=/app/archive/messages.db
       - NOTIFICATION_API_HOST=0.0.0.0
     ports:
       - '127.0.0.1:8787:8787'
@@ -19,7 +18,6 @@ services:
   jw-private:
     environment:
       - PUPPETEER_CACHE_DIR=/app/.cache/puppeteer
-      - ARCHIVE_DB=/app/archive/messages.db
       - NOTIFICATION_API_HOST=0.0.0.0
     ports:
       - '127.0.0.1:8788:8787'

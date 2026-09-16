@@ -164,7 +164,12 @@ because each answers only for its own number — `jw-business` on 127.0.0.1:8787
     ./wa.sh read 2362...@lid              # read a whole conversation
     ./wa.sh -a jw-private recent          # the personal number
 
-Claude reaches these through the `whatsapp` skill in `~/.claude/skills/`.
+Claude reaches these through `mcp-whatsapp.mjs`, a dependency-free stdio MCP
+server that shells out to this same script over SSH:
+
+    claude mcp add whatsapp -s user -- node /path/to/mcp-whatsapp.mjs
+
+Nothing is stored on the way — every tool is a live call into the session.
 
 `/send` takes a resolved chat id and never a display name, so an ambiguous
 "Kambiz" cannot silently go to the wrong person. It is deliberately separate
@@ -193,33 +198,6 @@ That last part matters. Opening a chat through `Store.Cmd.openChatAt({chat})`
 also loads history, but risks clearing the unread marker that `/chats` reports,
 which would make `unread` useless. Loading straight into the collection leaves
 `unreadCount` untouched — verified before and after.
-
-## Searchable message archive
-
-The jw bots append every message they see to `archive/messages.db` (SQLite, WAL,
-shared by both). It is a bind mount because the source tree is COPYed in at build
-time — an unmounted DB would be dropped by every rebuild. Enabled only by
-`ARCHIVE_DB` being set, which is how the kd instances stay out of it: they run the
-same image and their messages are not ours to keep.
-
-Archiving happens before the transcription filters, so group chats and the history
-WhatsApp replays on reconnect are stored too, regardless of `GROUPCHATS_ENABLED`.
-Inserts dedupe on `(account, msg_id)`. Whisper output is written back onto the row,
-so voice notes are searchable by what was said in them. A failed write disables the
-archive for that process rather than ever failing a transcription.
-
-    ./wa-search.sh "invoice"          # last 20 matches, contact names resolved
-    ./wa-search.sh "invoice" 100 Rene # 100 matches, only chats matching "Rene"
-
-Or query it directly — it is an ordinary table:
-
-    sqlite3 archive/messages.db "select count(*) from messages"
-
-`account = 'nchat-archive'` is the one-off import of the laptop's nchat history
-(176,050 messages, 2022-06 to 2026-02), loaded by ATTACHing
-`archive/nchat-import.sqlite` and INSERT-SELECTing. Live rows carry the bot name
-instead. Search is a `LIKE` scan and answers in under 100 ms at this size; add FTS5
-only when that stops being true.
 
 ## Monitoring
 

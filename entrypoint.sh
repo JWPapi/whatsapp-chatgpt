@@ -9,9 +9,6 @@ chown -R botuser:botuser /app/.wwebjs_auth 2>/dev/null || true
 if [ -d /app/notification-data ]; then
   chown -R botuser:botuser /app/notification-data
 fi
-if [ -d /app/archive ]; then
-  chown -R botuser:botuser /app/archive
-fi
 
 # Clean up stale Chromium lock files to prevent "profile in use" errors
 echo "Cleaning up stale lock files..."
