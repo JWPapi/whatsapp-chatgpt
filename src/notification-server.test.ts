@@ -19,6 +19,7 @@ test('authenticated, scoped, persistent and duplicate-safe notification delivery
       client: {
         getChats: async () => [{ isGroup: true, name: 'Team', id: { _serialized: '123@g.us' } }],
         searchMessages: async () => [],
+        listChats: async () => [],
         sendMessage: async id => {
           sent.push(id)
           if (fail) throw new Error('Connection lost')
@@ -94,6 +95,7 @@ test('search is authenticated, validated, and refuses a disconnected session', a
   const server = createNotificationServer({
     client: {
       getChats: async () => [],
+      listChats: async () => [],
       sendMessage: async () => ({ id: 'x' }),
       searchMessages: async (query, options) => {
         calls.push({ query, options })
@@ -153,4 +155,59 @@ test('search is authenticated, validated, and refuses a disconnected session', a
 
   ready = false
   assert.equal((await fetch(`${base}/search?q=invoice`, { headers: auth })).status, 503)
+})
+
+test('send requires a resolved chat id and refuses a display name', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'wa-notifications-'))
+  t.after(() => rm(directory, { recursive: true, force: true }))
+  const sent: Array<[string, string]> = []
+
+  const server = createNotificationServer({
+    client: {
+      getChats: async () => [],
+      listChats: async ({ unread }) =>
+        [
+          { id: '49111@c.us', name: 'Kambiz', isGroup: false, unread: 2, ts: 1, lastFromMe: false, last: 'hi' },
+          { id: '49222@c.us', name: 'Tracy', isGroup: false, unread: 0, ts: 0, lastFromMe: true, last: 'ok' },
+        ].filter(c => (unread ? c.unread > 0 : true)),
+      searchMessages: async () => [],
+      sendMessage: async (id, text) => {
+        sent.push([id, text])
+        return { id: 'message-1' }
+      },
+    },
+    ready: () => true,
+    token,
+    routes: { outreach: [], 'first-lead': [] },
+    journalDirectory: directory,
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise(resolve => server.close(() => resolve(undefined))))
+  const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+  const auth = { authorization: `Bearer ${token}`, 'content-type': 'application/json' }
+  const post = (body: unknown) =>
+    fetch(`${base}/send`, { method: 'POST', headers: auth, body: JSON.stringify(body) })
+
+  assert.equal(
+    (await post({ chatId: 'Kambiz', text: 'hello' })).status,
+    400,
+    'a display name must never be accepted as a destination',
+  )
+  assert.equal((await post({ chatId: '49111@c.us', text: '' })).status, 400, 'empty text')
+  assert.deepEqual(sent, [], 'nothing may be sent on a rejected request')
+
+  assert.equal((await post({ chatId: '49111@c.us', text: 'hello' })).status, 200)
+  assert.deepEqual(sent, [['49111@c.us', 'hello']])
+
+  assert.equal(
+    (await fetch(`${base}/send`, { method: 'POST', body: '{}' })).status,
+    401,
+    'send must require the token',
+  )
+
+  const unread = await fetch(`${base}/chats?unread=true`, { headers: auth })
+  assert.deepEqual(
+    ((await unread.json()) as Array<{ name: string }>).map(c => c.name),
+    ['Kambiz'],
+  )
 })

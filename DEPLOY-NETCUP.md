@@ -150,29 +150,43 @@ has no live code until it restarts.
     # from the dev machine: rsync (see step 3 above), then on the server:
     docker compose build jw-private && docker compose up -d
 
-## Searching WhatsApp
+## Reading and sending WhatsApp
 
-`GET /search?q=&limit=&chat=` on each jw bot's authenticated API asks WhatsApp's
-own message index *inside the running session*, so results are as current as the
-phone is and nothing is copied on the way. One port per bot, because each answers
-only for its own number:
+Each jw bot's authenticated API exposes its live session, one port per bot
+because each answers only for its own number — `jw-business` on 127.0.0.1:8787,
+`jw-private` on 8788. `wa.sh` wraps all of it:
 
-    ./wa-search.sh "invoice"                 # jw-business, 127.0.0.1:8787
-    ./wa-search.sh -a jw-private "danke" 500 # jw-private,  127.0.0.1:8788
-    ./wa-search.sh -c 49123@c.us "invoice"   # one chat
-    ./wa-search.sh -j "invoice"              # raw JSON
+    ./wa.sh recent                        # who messaged, with unread counts
+    ./wa.sh unread                        # only chats needing a reply
+    ./wa.sh search "invoice" 500          # WhatsApp's own index, back to ~2023
+    ./wa.sh chat Kambiz                   # resolve a name to a chat id
+    ./wa.sh send 2362...@lid "hello"      # send
+    ./wa.sh log 2362...@lid               # conversation, from the local archive
+    ./wa.sh -a jw-private recent          # the personal number
 
-Reach is whatever the linked device has synced — measured back to Jan 2023, and it
-includes voice notes the bot transcribed. No paging: WhatsApp's own overlaps (page 1
-of a 2-row page returns 3 rows, both of page 0's included), but a single request
-returns the complete match set when the limit is high enough. Cap is 500; if you hit
-it, raise the limit or narrow with `-c`.
+Claude reaches these through the `whatsapp` skill in `~/.claude/skills/`.
 
-Results are projected inside the page rather than through `client.searchMessages()`,
-which maps every hit with `WWebJS.getMessageModel` — that serializes the whole
-message and is what breaks on current @lid chats. On a media message `body` holds
-the base64 payload, so only `chat`-type messages return `body`; everything else
-returns its `caption`.
+`/send` takes a resolved chat id and never a display name, so an ambiguous
+"Kambiz" cannot silently go to the wrong person. It is deliberately separate
+from the notification routes, which stay restricted to server-configured groups.
+
+Search reach is whatever the linked device has synced — measured back to Jan
+2023, including voice notes the bot transcribed. There is no paging: WhatsApp's
+own overlaps (page 1 of a 2-row page returns 3 rows, both of page 0's included),
+but one request returns the complete match set when the limit is high enough.
+Cap is 500.
+
+Results are projected inside the page rather than through
+`client.searchMessages()` / `WWebJS.getChats()`, which hydrate every hit with
+`getMessageModel` — that serializes the whole message and is what breaks on
+current @lid chats. On a media message `body` holds the base64 payload, so only
+`chat`-type messages return `body`; everything else returns its `caption`.
+
+**Conversation backfill does not work on this WhatsApp Web build.**
+`Store.ConversationMsgs.loadEarlierMsgs` throws on a missing internal
+(`waitForChatLoading`), same family of breakage as `WAWebSetPushnameConnAction`,
+so `chat.fetchMessages()` cannot pull the middle of an old thread. Use `search`
+with a distinctive term, or `log` for anything the archive has seen.
 
 ## Searchable message archive
 

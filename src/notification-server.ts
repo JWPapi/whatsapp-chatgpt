@@ -36,12 +36,37 @@ type NotificationClient = {
   getChats(): Promise<Array<{ isGroup: boolean; name: string; id: { _serialized: string } }>>
   sendMessage(chatId: string, text: string, options: { sendSeen: false }): Promise<unknown>
   searchMessages(query: string, options: { limit: number; chatId?: string }): Promise<SearchHit[]>
+  listChats(options: { limit: number; unread: boolean }): Promise<ChatSummary[]>
 }
 
 // No `page`: WhatsApp's own pagination overlaps — asking for page 1 of a
 // 2-result page returns 3 rows including both from page 0 — but page 0 with a
 // large enough limit returns the complete result set anyway (46 of 46 matches
 // reaching back to 2023, in 50ms). A bigger limit is the honest knob.
+export type ChatSummary = {
+  id: string
+  name: string | null
+  isGroup: boolean
+  unread: number
+  ts: number | null
+  lastFromMe: boolean | null
+  last: string | null
+}
+
+const chatsSchema = z.object({
+  limit: z.coerce.number().int().min(1).max(200).default(30),
+  unread: z.coerce.boolean().default(false),
+})
+
+const sendSchema = z
+  .object({
+    // A resolved chat id, never a display name: the caller has to look the
+    // contact up first, so an ambiguous "Kambiz" can never silently pick one.
+    chatId: z.string().regex(/^[\w.-]+@(c\.us|g\.us|lid)$/),
+    text: z.string().min(1).max(4000),
+  })
+  .strict()
+
 const searchSchema = z.object({
   q: z.string().min(1).max(200),
   limit: z.coerce.number().int().min(1).max(500).default(20),
@@ -171,6 +196,22 @@ export function createNotificationServer(options: {
         )
         return
       }
+      if (req.method === 'GET' && (req.url ?? '').startsWith('/chats?')) {
+        if (!options.ready()) throw new HttpError(503, 'WhatsApp is disconnected')
+        const params = new URL(req.url ?? '', 'http://localhost').searchParams
+        const parsed = chatsSchema.safeParse(Object.fromEntries(params))
+        if (!parsed.success) throw new HttpError(400, 'Invalid request')
+        reply(200, await options.client.listChats(parsed.data))
+        return
+      }
+      if (req.method === 'POST' && req.url === '/send') {
+        if (!options.ready()) throw new HttpError(503, 'WhatsApp is disconnected')
+        const parsed = sendSchema.safeParse(await readBody(req))
+        if (!parsed.success) throw new HttpError(400, 'Invalid message')
+        await options.client.sendMessage(parsed.data.chatId, parsed.data.text, { sendSeen: false })
+        reply(200, { sent: true, chatId: parsed.data.chatId })
+        return
+      }
       if (req.method === 'GET' && (req.url ?? '').startsWith('/search?')) {
         if (!options.ready()) throw new HttpError(503, 'WhatsApp is disconnected')
         const params = new URL(req.url ?? '', 'http://localhost').searchParams
@@ -265,6 +306,40 @@ export function startNotificationServer(client: Client, ready: () => boolean) {
           query,
           limit,
           chatId,
+        )
+      },
+      // Reads the chat models directly for the same reason as searchMessages:
+      // WWebJS.getChats() hydrates every contact and last message, which is
+      // what breaks on @lid chats.
+      listChats: async ({ limit, unread }) => {
+        if (!client.pupPage) throw new Error('WhatsApp browser is unavailable')
+        return client.pupPage.evaluate(
+          (n: number, unreadOnly: boolean) => {
+            const store = (globalThis as any).Store
+            return store.Chat.getModelsArray()
+              .slice()
+              .sort((a: any, b: any) => (b?.t ?? 0) - (a?.t ?? 0))
+              .filter((c: any) => (unreadOnly ? (c?.unreadCount ?? 0) > 0 : true))
+              .slice(0, n)
+              .map((c: any) => {
+                const msgs = c?.msgs?.getModelsArray?.() ?? []
+                const last = msgs[msgs.length - 1]
+                return {
+                  id: c?.id?._serialized ?? null,
+                  name: c?.formattedTitle ?? c?.name ?? null,
+                  isGroup: c?.id?.server === 'g.us',
+                  unread: c?.unreadCount ?? 0,
+                  ts: c?.t ?? null,
+                  lastFromMe: last?.id ? Boolean(last.id.fromMe) : null,
+                  last: last
+                    ? (last.type === 'chat' ? (last.body ?? null) : (last.caption ?? null))
+                    : null,
+                }
+              })
+              .filter((c: any) => c.id)
+          },
+          limit,
+          unread,
         )
       },
       getChats: async () => {
