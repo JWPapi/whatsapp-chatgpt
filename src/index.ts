@@ -165,29 +165,143 @@ const start = async (): Promise<void> => {
 
     client.initialize().catch(console.error)
 
-    // whatsapp-web.js 1.34.6 only ever emits AUTHENTICATED/READY from AuthStore's
-    // `change:hasSynced` event. Since WhatsApp Web 2.3000.1047xxx the flag is
-    // already true by the time the library attaches that listener, so the event
-    // never fires and the bot sits at "Opening session..." forever with a healthy,
-    // connected page. Fire the binding ourselves when we see that state.
-    // ponytail: polling nudge, drop it when upstream fixes the race.
-    const nudge = setInterval(async () => {
-      if (ready) return clearInterval(nudge)
+    // Three ways whatsapp-web.js 1.34.6 leaves a healthy-looking page with a dead
+    // client. All are silent: they happen inside page bindings, where puppeteer
+    // swallows rejections.
+    //
+    //  1. READY is only ever emitted from AuthStore's `change:hasSynced` event.
+    //     Since WhatsApp Web 2.3000.1047xxx the flag is already true by the time
+    //     the listener attaches, so it never fires and the bot sits at
+    //     "Opening session..." forever.
+    //  2. attachEventListeners() can stall part-way through its 16 back-to-back
+    //     page.exposeFunction() calls. A later hasSynced change re-enters the
+    //     handler, sees window.Store/WWebJS already injected, skips the attach and
+    //     emits READY anyway — so the bot reports ready having never reached the
+    //     evaluate() that wires the Store.Msg listeners, and ignores every message.
+    //  3. That stall can also wedge the whole CDP connection: every later
+    //     pupPage call queues behind it and never returns, while a separate
+    //     connection to the same browser answers in milliseconds. Nothing
+    //     in-process can recover from this one, so the only way out is to die and
+    //     let Docker's `restart: unless-stopped` bring us back.
+    //
+    // Missing bindings are the tell for (2): they are named by whatsapp-web.js
+    // rather than by WhatsApp's minifier, so unlike the listener registry (a
+    // minified `$1` today, `_events` in older builds) they survive a WhatsApp Web
+    // release. The exposeFunction calls are the last thing before the wiring
+    // evaluate, and that evaluate cannot fail on its own, so "all 16 present"
+    // means the attach ran to completion.
+    // ponytail: polling watchdog, drop it when upstream fixes any of this.
+    const attachBindings = [
+      'onAddMessageEvent',
+      'onChangeMessageTypeEvent',
+      'onChangeMessageEvent',
+      'onRemoveMessageEvent',
+      'onMessageAckEvent',
+      'onChatUnreadCountEvent',
+      'onMessageMediaUploadedEvent',
+      'onAppStateChangedEvent',
+      'onBatteryStateChangedEvent',
+      'onIncomingCall',
+      'onReaction',
+      'onRemoveChatEvent',
+      'onArchiveChatEvent',
+      'onEditMessageEvent',
+      'onAddMessageCiphertextEvent',
+      'onPollVoteEvent',
+    ]
+    const TIMED_OUT = Symbol('timed-out')
+    let stalledChecks = 0
+    let hungChecks = 0
+    let lastMissing = -1
+    let reattached = false
+    let busy = false
+
+    // A healthy evaluate answers in milliseconds; anything slower means the
+    // connection is queued behind the stalled attach, not merely busy.
+    const ask = async <T>(run: Promise<T>): Promise<T | typeof TIMED_OUT> => {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      try {
+        return await Promise.race([
+          run,
+          new Promise<typeof TIMED_OUT>(resolve => {
+            timer = setTimeout(() => resolve(TIMED_OUT), 30_000)
+          }),
+        ])
+      } catch {
+        return TIMED_OUT
+      } finally {
+        clearTimeout(timer)
+      }
+    }
+
+    setInterval(async () => {
       const page = (client as any).pupPage
-      if (!page) return
-      const stuck = await page
-        .evaluate(
-          () =>
-            typeof (window as any).onAppStateHasSyncedEvent === 'function' &&
-            (window as any).AuthStore?.AppState?.hasSynced === true,
+      if (!page || busy) return
+
+      if (!ready) {
+        const synced = await ask<boolean>(
+          page.evaluate(
+            () =>
+              typeof (window as any).onAppStateHasSyncedEvent === 'function' &&
+              (window as any).AuthStore?.AppState?.hasSynced === true,
+          ),
         )
-        .catch(() => false)
-      if (!stuck) return
-      clearInterval(nudge)
-      console.log('[Startup] hasSynced already true, firing onAppStateHasSyncedEvent manually')
-      page.evaluate(() => (window as any).onAppStateHasSyncedEvent()).catch((e: Error) => {
-        console.error('[Startup] manual sync nudge failed:', e.message)
-      })
+        if (synced === TIMED_OUT || !synced) return
+        console.log('[Watchdog] hasSynced already true, firing onAppStateHasSyncedEvent manually')
+        page.evaluate(() => (window as any).onAppStateHasSyncedEvent()).catch((e: Error) => {
+          console.error('[Watchdog] manual sync nudge failed:', e.message)
+        })
+        return
+      }
+
+      const missing = await ask<string[]>(
+        page.evaluate(
+          (names: string[]) => names.filter(n => typeof (window as any)[n] !== 'function'),
+          attachBindings,
+        ),
+      )
+
+      if (missing === TIMED_OUT) {
+        if (++hungChecks < 3) return
+        console.error('[Watchdog] puppeteer connection wedged; exiting for a clean restart')
+        process.exit(1)
+      }
+      hungChecks = 0
+
+      if (missing.length === 0) {
+        lastMissing = 0
+        stalledChecks = 0
+        return
+      }
+
+      // The attach is slow — each exposeFunction takes seconds against a loaded
+      // WhatsApp Web, so the full run can take minutes — and a slow attach in
+      // flight looks exactly like a stalled one. Re-running it concurrently, or
+      // after it has quietly finished, would double every message listener. So
+      // only act once the missing count has stopped moving for three checks.
+      if (missing.length !== lastMissing) {
+        lastMissing = missing.length
+        stalledChecks = 0
+        return
+      }
+      if (++stalledChecks < 3) return
+      console.log(`[Watchdog] attach incomplete, missing ${missing.length}: ${missing.join(', ')}`)
+
+      if (reattached) {
+        console.error('[Watchdog] still incomplete after a re-attach; exiting for a clean restart')
+        process.exit(1)
+      }
+
+      reattached = true
+      busy = true
+      try {
+        await (client as any).attachEventListeners()
+        console.log('[Watchdog] event listeners attached')
+      } catch (error) {
+        console.error('[Watchdog] re-attach failed:', (error as Error).message)
+      } finally {
+        busy = false
+      }
     }, 60_000)
   } catch (error) {
     console.error('Error initializing WhatsApp client:', error)
