@@ -152,6 +152,22 @@ has no live code until it restarts.
 
 ## Monitoring
 
+Set `AI_GATEWAY_API_KEY` in `.env.shared` (all bots) or `.env.<name>` (one bot)
+to route Whisper through Vercel AI Gateway using `openai/whisper-1`. Requests use
+the gateway key's billing setup. Without this key, the bot uses `OPENAI_API_KEY`
+directly. Gateway errors never cause fallback to direct OpenAI. Recreate the
+affected container with `docker compose up -d <name>` after changing credentials.
+Vercel requests have a two-minute overall timeout and at most two retries.
+
+Whisper failures are returned as `Transcription failed: <error>` instead of being
+reported as unintelligible audio. After three consecutive connection failures
+(including timeouts, counted after SDK retries), the bot exits with status 1.
+It waits 10 seconds to allow the error reply to send; Docker's
+`restart: unless-stopped` policy then restarts that instance. Successful
+transcriptions and non-connection errors reset the counter. Authentication,
+rate-limit, and other API response errors do not trigger a restart. Once a
+restart is scheduled, concurrent requests cannot cancel it.
+
     docker stats --no-stream
     free -m
 

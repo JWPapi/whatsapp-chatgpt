@@ -95,7 +95,14 @@ async function handle(message: Message, mark: (s: string) => void): Promise<void
   const audio = Buffer.from(media.data, 'base64')
   cli.print(`[Transcription] Transcribing ${(audio.length / 1024).toFixed(1)}KB audio...`)
 
-  const { text } = await transcribeOpenAI(audio)
+  mark('transcribe')
+  const { text, error } = await transcribeOpenAI(audio)
+
+  if (error) {
+    mark('transcription-error-reply')
+    await safeReply(message, `Transcription failed: ${error.slice(0, 500)}\nPlease try again later.`)
+    return
+  }
 
   if (!text) {
     await safeReply(message, "I couldn't understand what you said.")

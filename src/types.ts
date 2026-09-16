@@ -10,4 +10,5 @@ export interface Config {
 export interface TranscriptionResult {
   text: string
   language?: string
+  error?: string
 }

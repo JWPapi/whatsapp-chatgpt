@@ -1,0 +1,11 @@
+# Enable only the business instance, without exposing the API to the internet.
+# docker compose -f docker-compose.yml -f docker-compose.notifications.yml up -d jw-business
+services:
+  jw-business:
+    environment:
+      - PUPPETEER_CACHE_DIR=/app/.cache/puppeteer
+      - NOTIFICATION_API_HOST=0.0.0.0
+    ports:
+      - '127.0.0.1:8787:8787'
+    volumes:
+      - ./notification-data/jw-business:/app/notification-data

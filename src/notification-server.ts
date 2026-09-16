@@ -1,0 +1,241 @@
+import { createHash, timingSafeEqual } from 'node:crypto'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { createServer, type IncomingMessage } from 'node:http'
+import { join } from 'node:path'
+import { z } from 'zod'
+import type { Client } from 'whatsapp-web.js'
+import { restoreNotificationMessageKey } from './notification-message-key.js'
+
+const commonFields = {
+  eventId: z.string().min(1).max(200),
+  text: z.string().min(1).max(12000),
+}
+const requestSchema = z.discriminatedUnion('route', [
+  z.object({ ...commonFields, route: z.enum(['outreach', 'first-lead']) }).strict(),
+  z
+    .object({
+      ...commonFields,
+      route: z.literal('first-lead-reply'),
+      phone: z.string().regex(/^\+\d{7,15}$/),
+    })
+    .strict(),
+])
+
+type NotificationClient = {
+  getChats(): Promise<Array<{ isGroup: boolean; name: string; id: { _serialized: string } }>>
+  sendMessage(chatId: string, text: string, options: { sendSeen: false }): Promise<unknown>
+}
+
+class HttpError extends Error {
+  constructor(public status: number, message: string) {
+    super(message)
+  }
+}
+
+async function readBody(req: IncomingMessage) {
+  const chunks: Buffer[] = []
+  let size = 0
+  for await (const chunk of req) {
+    size += chunk.length
+    if (size > 64000) throw new HttpError(413, 'Request too large')
+    chunks.push(Buffer.from(chunk))
+  }
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown
+  } catch {
+    throw new HttpError(400, 'Invalid JSON')
+  }
+}
+
+/** Server-configured destinations only: callers cannot send to arbitrary chats. */
+export function createNotificationServer(options: {
+  client: NotificationClient
+  ready: () => boolean
+  token: string
+  routes: Record<'outreach' | 'first-lead', string[]>
+  journalDirectory: string
+}) {
+  if (options.token.length < 32)
+    throw new Error('Notification token must have at least 32 characters')
+  for (const groups of Object.values(options.routes)) {
+    if (groups.some(id => !/^\d+(?:-\d+)?@g\.us$/.test(id)))
+      throw new Error('Invalid notification group ID')
+  }
+  const tokenHash = createHash('sha256').update(`Bearer ${options.token}`).digest()
+  let queue: Promise<unknown> = Promise.resolve()
+  let queued = 0
+
+  const deliver = async (input: z.infer<typeof requestSchema>) => {
+    const groups =
+      input.route === 'first-lead-reply'
+        ? [`${input.phone.slice(1)}@c.us`]
+        : [...new Set(options.routes[input.route])]
+    if (!groups.length) throw new HttpError(503, 'No groups configured for this route')
+    if (!options.ready()) throw new HttpError(503, 'WhatsApp is disconnected')
+    await mkdir(options.journalDirectory, { recursive: true, mode: 0o700 })
+    const bodyHash = createHash('sha256').update(input.text).digest('hex')
+    for (const group of groups) {
+      const key = createHash('sha256')
+        .update(JSON.stringify([input.route, input.eventId, group]))
+        .digest('hex')
+      const file = join(options.journalDirectory, `${key}.json`)
+      let previous: { state: string; bodyHash: string } | undefined
+      try {
+        previous = JSON.parse(await readFile(file, 'utf8'))
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      }
+      if (previous) {
+        if (previous.bodyHash !== bodyHash)
+          throw new HttpError(409, 'Event ID already used with different content')
+        if (previous.state === 'sent') continue
+        // A crash/timeout during send is ambiguous. Require reconciliation instead of duplicating a lead.
+        throw new HttpError(
+          409,
+          'Delivery uncertain; operator must reconcile the notification journal',
+        )
+      }
+      await writeFile(
+        file,
+        JSON.stringify({ state: 'sending', bodyHash, at: new Date().toISOString() }),
+        { flag: 'wx', mode: 0o600 },
+      )
+      try {
+        const message = await options.client.sendMessage(group, input.text, { sendSeen: false })
+        if (!message || typeof message !== 'object' || !('id' in message))
+          throw new Error('No message acknowledgement')
+        await writeFile(
+          file,
+          JSON.stringify({ state: 'sent', bodyHash, at: new Date().toISOString() }),
+          { mode: 0o600 },
+        )
+      } catch {
+        throw new HttpError(
+          409,
+          'Delivery uncertain; operator must reconcile the notification journal',
+        )
+      }
+    }
+    return { delivered: groups.length }
+  }
+
+  const server = createServer(async (req, res) => {
+    const reply = (status: number, body: unknown) => {
+      res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
+      res.end(JSON.stringify(body))
+    }
+    try {
+      const supplied = createHash('sha256')
+        .update(req.headers.authorization ?? '')
+        .digest()
+      if (!timingSafeEqual(tokenHash, supplied)) throw new HttpError(401, 'Unauthorized')
+      if (req.method === 'GET' && req.url === '/health') {
+        reply(options.ready() ? 200 : 503, {
+          ready: options.ready(),
+          routes: Object.fromEntries(
+            Object.entries(options.routes).map(([route, ids]) => [route, ids.length]),
+          ),
+        })
+        return
+      }
+      if (req.method === 'GET' && req.url === '/groups') {
+        if (!options.ready()) throw new HttpError(503, 'WhatsApp is disconnected')
+        const chats = await options.client.getChats()
+        reply(
+          200,
+          chats
+            .filter(chat => chat.isGroup)
+            .map(chat => ({ id: chat.id._serialized, name: chat.name })),
+        )
+        return
+      }
+      if (req.method !== 'POST' || req.url !== '/notifications')
+        throw new HttpError(404, 'Not found')
+      const parsed = requestSchema.safeParse(await readBody(req))
+      if (!parsed.success) throw new HttpError(400, 'Invalid notification')
+      if (queued >= 50) throw new HttpError(429, 'Notification queue full')
+      queued++
+      const result = queue.then(() => deliver(parsed.data))
+      queue = result.catch(() => undefined)
+      try {
+        reply(200, await result)
+      } finally {
+        queued--
+      }
+    } catch (error) {
+      const status = error instanceof HttpError ? error.status : 500
+      reply(status, {
+        error: error instanceof HttpError ? error.message : 'Notification service failed',
+      })
+      if (status >= 500 || status === 409)
+        console.error(`[Notifications] Request failed (${status})`)
+    }
+  })
+  server.requestTimeout = 15000
+  server.headersTimeout = 10000
+  return server
+}
+
+export function startNotificationServer(client: Client, ready: () => boolean) {
+  const token = process.env.NOTIFICATION_API_TOKEN
+  if (!token) return
+  const ids = (value?: string) =>
+    (value ?? '')
+      .split(',')
+      .map(id => id.trim())
+      .filter(Boolean)
+  const server = createNotificationServer({
+    client: {
+      sendMessage: async (chatId, text, options) => {
+        if (!client.pupPage) throw new Error('WhatsApp browser is unavailable')
+        await client.pupPage.evaluate(restoreNotificationMessageKey)
+        return client.sendMessage(chatId, text, { ...options, waitUntilMsgSent: true })
+      },
+      getChats: async () => {
+        try {
+          return await client.getChats()
+        } catch {
+          // getChats serializes every contact and last message; current @lid chats can
+          // break that upstream. Read group names/IDs only, without contact/message hydration.
+          if (!client.pupPage) throw new Error('WhatsApp browser is unavailable')
+          return client.pupPage.evaluate(() => {
+            const store = (
+              globalThis as unknown as {
+                Store: {
+                  Chat: {
+                    getModelsArray(): Array<{
+                      id: { server?: string; user?: string; _serialized?: string }
+                      name?: string
+                      formattedTitle?: string
+                    }>
+                  }
+                }
+              }
+            ).Store
+            return store.Chat.getModelsArray()
+              .filter(chat => chat.id?.server === 'g.us')
+              .map(chat => ({
+                isGroup: true,
+                name: chat.name || chat.formattedTitle || '',
+                id: { _serialized: chat.id._serialized || `${chat.id.user}@g.us` },
+              }))
+          })
+        }
+      },
+    },
+    ready,
+    token,
+    routes: {
+      outreach: ids(process.env.NOTIFICATION_OUTREACH_GROUP_IDS),
+      'first-lead': ids(process.env.NOTIFICATION_FIRST_LEAD_GROUP_IDS),
+    },
+    journalDirectory: process.env.NOTIFICATION_JOURNAL_DIR ?? '/app/notification-data',
+  })
+  server.listen(
+    Number(process.env.NOTIFICATION_API_PORT ?? 8787),
+    process.env.NOTIFICATION_API_HOST ?? '127.0.0.1',
+    () => {
+      console.log('[Notifications] Authenticated notification API listening')
+    },
+  )
+}

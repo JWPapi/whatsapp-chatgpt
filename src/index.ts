@@ -4,6 +4,7 @@ import { Client, Events, LocalAuth } from 'whatsapp-web.js'
 import constants from './constants.js'
 import * as cli from './cli/ui.js'
 import { handleIncomingMessage } from './handlers/message.js'
+import { startNotificationServer } from './notification-server.js'
 
 // Global error handlers to prevent crashes from whatsapp-web.js internal errors
 process.on('unhandledRejection', (reason: unknown) => {
@@ -37,7 +38,9 @@ const client = new Client({
   qrMaxRetries: 5,
   puppeteer: {
     headless: true,
-    ...(process.env.PUPPETEER_EXECUTABLE_PATH ? { executablePath: process.env.PUPPETEER_EXECUTABLE_PATH } : {}),
+    ...(process.env.PUPPETEER_EXECUTABLE_PATH
+      ? { executablePath: process.env.PUPPETEER_EXECUTABLE_PATH }
+      : {}),
     protocolTimeout: 180000, // 3 minute timeout
     args: [
       '--no-sandbox',
@@ -60,6 +63,8 @@ const client = new Client({
 
 const start = async (): Promise<void> => {
   cli.printIntro()
+  let ready = false
+  startNotificationServer(client, () => ready)
 
   try {
     client.on(Events.QR_RECEIVED, (qr: string) => {
@@ -80,26 +85,32 @@ const start = async (): Promise<void> => {
     })
 
     client.on(Events.AUTHENTICATION_FAILURE, () => {
+      ready = false
       console.log('[DEBUG] AUTHENTICATION_FAILURE event fired')
       cli.printAuthenticationFailure()
     })
 
     client.on(Events.DISCONNECTED, (reason: string) => {
+      ready = false
       console.log(`[DEBUG] DISCONNECTED: ${reason}`)
     })
 
     client.on(Events.READY, () => {
+      ready = true
       console.log('[DEBUG] READY event fired')
       cli.printOutro()
 
-      if (!process.env.OPENAI_API_KEY) {
-        cli.print('[Startup] WARNING: OPENAI_API_KEY missing — transcription will fail')
+      if (process.env.AI_GATEWAY_API_KEY) {
+        cli.print('[Startup] Transcription (Whisper via Vercel AI Gateway) ready')
+      } else if (!process.env.OPENAI_API_KEY) {
+        cli.print(
+          '[Startup] WARNING: AI_GATEWAY_API_KEY and OPENAI_API_KEY missing; transcription will fail',
+        )
       } else {
         cli.print('[Startup] Transcription (Whisper) ready')
       }
 
       botReadyTimestamp = new Date()
-
     })
 
     client.on(Events.MESSAGE_RECEIVED, async message => {
