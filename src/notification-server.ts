@@ -37,6 +37,7 @@ type NotificationClient = {
   sendMessage(chatId: string, text: string, options: { sendSeen: false }): Promise<unknown>
   searchMessages(query: string, options: { limit: number; chatId?: string }): Promise<SearchHit[]>
   listChats(options: { limit: number; unread: boolean }): Promise<ChatSummary[]>
+  chatMessages(options: { chatId: string; limit: number }): Promise<SearchHit[] | null>
 }
 
 // No `page`: WhatsApp's own pagination overlaps — asking for page 1 of a
@@ -66,6 +67,11 @@ const sendSchema = z
     text: z.string().min(1).max(4000),
   })
   .strict()
+
+const messagesSchema = z.object({
+  chat: z.string().min(1).max(100),
+  limit: z.coerce.number().int().min(1).max(500).default(50),
+})
 
 const searchSchema = z.object({
   q: z.string().min(1).max(200),
@@ -204,6 +210,19 @@ export function createNotificationServer(options: {
         reply(200, await options.client.listChats(parsed.data))
         return
       }
+      if (req.method === 'GET' && (req.url ?? '').startsWith('/messages?')) {
+        if (!options.ready()) throw new HttpError(503, 'WhatsApp is disconnected')
+        const params = new URL(req.url ?? '', 'http://localhost').searchParams
+        const parsed = messagesSchema.safeParse(Object.fromEntries(params))
+        if (!parsed.success) throw new HttpError(400, 'Invalid request')
+        const messages = await options.client.chatMessages({
+          chatId: parsed.data.chat,
+          limit: parsed.data.limit,
+        })
+        if (messages === null) throw new HttpError(404, 'No such chat')
+        reply(200, messages)
+        return
+      }
       if (req.method === 'POST' && req.url === '/send') {
         if (!options.ready()) throw new HttpError(503, 'WhatsApp is disconnected')
         const parsed = sendSchema.safeParse(await readBody(req))
@@ -306,6 +325,50 @@ export function startNotificationServer(client: Client, ready: () => boolean) {
           query,
           limit,
           chatId,
+        )
+      },
+      // Real conversation history, pulled on demand.
+      //
+      // whatsapp-web.js's chat.fetchMessages() is dead on this build because it
+      // calls loadEarlierMsgs(chat, chat.msgs) positionally; the module now takes
+      // a single options object, so it throws on an undefined internal. Passing
+      // {chat} works and needs no open chat — which matters, because opening one
+      // through Store.Cmd risks clearing the unread marker we report in /chats.
+      chatMessages: async ({ chatId, limit }) => {
+        if (!client.pupPage) throw new Error('WhatsApp browser is unavailable')
+        return client.pupPage.evaluate(
+          async (id: string, n: number) => {
+            const store = (globalThis as any).Store
+            const load = (globalThis as any).require('WAWebChatLoadMessages')
+            const chat = store.Chat.get(id)
+            if (!chat) return null
+
+            // Each round fetches a page; cap the rounds so a chat that keeps
+            // returning a trickle cannot spin here forever.
+            for (let round = 0; round < 30; round++) {
+              if ((chat.msgs?.getModelsArray?.() ?? []).length >= n) break
+              const got = await load.loadEarlierMsgs({ chat })
+              // Returns undefined, not [], once it runs out.
+              if (!Array.isArray(got) || got.length === 0) break
+            }
+
+            const all = chat.msgs?.getModelsArray?.() ?? []
+            return all.slice(-n).map((m: any) => {
+              const mid = m?.id ?? {}
+              return {
+                id: mid._serialized ?? mid.$1 ?? null,
+                ts: m?.t ?? null,
+                chat: chat.formattedTitle ?? chat.name ?? null,
+                chatId: id,
+                from: mid.fromMe ? 'me' : (m?.author?._serialized ?? m?.author ?? null),
+                fromMe: Boolean(mid.fromMe),
+                type: m?.type ?? null,
+                body: m?.type === 'chat' ? (m?.body ?? null) : (m?.caption ?? null),
+              }
+            })
+          },
+          chatId,
+          limit,
         )
       },
       // Reads the chat models directly for the same reason as searchMessages:

@@ -20,6 +20,7 @@ test('authenticated, scoped, persistent and duplicate-safe notification delivery
         getChats: async () => [{ isGroup: true, name: 'Team', id: { _serialized: '123@g.us' } }],
         searchMessages: async () => [],
         listChats: async () => [],
+        chatMessages: async () => [],
         sendMessage: async id => {
           sent.push(id)
           if (fail) throw new Error('Connection lost')
@@ -96,6 +97,7 @@ test('search is authenticated, validated, and refuses a disconnected session', a
     client: {
       getChats: async () => [],
       listChats: async () => [],
+      chatMessages: async () => [],
       sendMessage: async () => ({ id: 'x' }),
       searchMessages: async (query, options) => {
         calls.push({ query, options })
@@ -171,6 +173,7 @@ test('send requires a resolved chat id and refuses a display name', async t => {
           { id: '49222@c.us', name: 'Tracy', isGroup: false, unread: 0, ts: 0, lastFromMe: true, last: 'ok' },
         ].filter(c => (unread ? c.unread > 0 : true)),
       searchMessages: async () => [],
+      chatMessages: async ({ chatId }) => (chatId === '49111@c.us' ? [] : null),
       sendMessage: async (id, text) => {
         sent.push([id, text])
         return { id: 'message-1' }
@@ -210,4 +213,32 @@ test('send requires a resolved chat id and refuses a display name', async t => {
     ((await unread.json()) as Array<{ name: string }>).map(c => c.name),
     ['Kambiz'],
   )
+})
+
+test('messages 404s an unknown chat rather than returning an empty thread', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'wa-notifications-'))
+  t.after(() => rm(directory, { recursive: true, force: true }))
+
+  const server = createNotificationServer({
+    client: {
+      getChats: async () => [],
+      listChats: async () => [],
+      searchMessages: async () => [],
+      // null means "no such chat"; [] means "a real chat with nothing in it".
+      chatMessages: async ({ chatId }) => (chatId === '49111@c.us' ? [] : null),
+      sendMessage: async () => ({ id: 'x' }),
+    },
+    ready: () => true,
+    token,
+    routes: { outreach: [], 'first-lead': [] },
+    journalDirectory: directory,
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise(resolve => server.close(() => resolve(undefined))))
+  const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+  const auth = { authorization: `Bearer ${token}` }
+
+  assert.equal((await fetch(`${base}/messages?chat=49111@c.us`, { headers: auth })).status, 200)
+  assert.equal((await fetch(`${base}/messages?chat=nope@c.us`, { headers: auth })).status, 404)
+  assert.equal((await fetch(`${base}/messages?chat=49111@c.us`)).status, 401)
 })

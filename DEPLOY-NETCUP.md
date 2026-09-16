@@ -161,7 +161,7 @@ because each answers only for its own number — `jw-business` on 127.0.0.1:8787
     ./wa.sh search "invoice" 500          # WhatsApp's own index, back to ~2023
     ./wa.sh chat Kambiz                   # resolve a name to a chat id
     ./wa.sh send 2362...@lid "hello"      # send
-    ./wa.sh log 2362...@lid               # conversation, from the local archive
+    ./wa.sh read 2362...@lid              # read a whole conversation
     ./wa.sh -a jw-private recent          # the personal number
 
 Claude reaches these through the `whatsapp` skill in `~/.claude/skills/`.
@@ -182,11 +182,17 @@ Results are projected inside the page rather than through
 current @lid chats. On a media message `body` holds the base64 payload, so only
 `chat`-type messages return `body`; everything else returns its `caption`.
 
-**Conversation backfill does not work on this WhatsApp Web build.**
-`Store.ConversationMsgs.loadEarlierMsgs` throws on a missing internal
-(`waitForChatLoading`), same family of breakage as `WAWebSetPushnameConnAction`,
-so `chat.fetchMessages()` cannot pull the middle of an old thread. Use `search`
-with a distinctive term, or `log` for anything the archive has seen.
+`/messages` pulls real conversation history on demand — 2 to 202 messages in
+633ms in testing, reaching months back. whatsapp-web.js's `chat.fetchMessages()`
+is dead on this build only because it calls
+`loadEarlierMsgs(chat, chat.msgs)` positionally: the module now takes a single
+options object, so it throws on an undefined internal. `loadEarlierMsgs({chat})`
+works, and needs no open chat.
+
+That last part matters. Opening a chat through `Store.Cmd.openChatAt({chat})`
+also loads history, but risks clearing the unread marker that `/chats` reports,
+which would make `unread` useless. Loading straight into the collection leaves
+`unreadCount` untouched — verified before and after.
 
 ## Searchable message archive
 

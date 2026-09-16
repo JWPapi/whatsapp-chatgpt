@@ -6,7 +6,7 @@
 #   wa.sh search <terms> [limit]      WhatsApp's own index, back to ~2023
 #   wa.sh chat <name>                 find a chat id by name (for send)
 #   wa.sh send <chatId> <text>        send a message
-#   wa.sh log <chatId> [limit]        recent messages from the local archive
+#   wa.sh read <chatId> [limit]       the conversation itself, oldest-last
 #
 # -a picks the account, default jw-business:
 #   wa.sh -a jw-private recent
@@ -119,20 +119,21 @@ case "$cmd" in
         -H 'Content-Type: application/json' --data-binary @- "$api/send"
     echo
     ;;
-  log)
+  read)
     [[ -z "${1:-}" ]] && {
-      echo "usage: $0 log <chatId> [limit]" >&2
+      echo "usage: $0 read <chatId> [limit]" >&2
       exit 1
     }
-    # The live session cannot backfill a conversation on this WhatsApp Web
-    # build (WAWebChatLoadMessages is broken), so recent history comes from
-    # the archive the bots write.
-    sqlite3 -separator '  ' archive/messages.db "
-      SELECT datetime(ts,'unixepoch'),
-             CASE WHEN from_me THEN 'me' ELSE 'them' END,
-             substr(coalesce(body, transcript, '[' || coalesce(type,'media') || ']'), 1, 160)
-      FROM messages WHERE chat_id = '${1//\'/\'\'}'
-      ORDER BY ts DESC LIMIT $((${2:-20} + 0));"
+    # Pulls real history on demand and does NOT open the chat, so unread
+    # markers survive being read here.
+    get /messages --data-urlencode "chat=$1" --data-urlencode "limit=${2:-50}" | emit '
+      if type=="object" then "error: \(.error // .)"
+      elif length==0 then "no messages" else .[] |
+        '"$when"' + "  " +
+        (if .fromMe then "me  " else "them" end) + "  " +
+        (if (.body // "")=="" then "[\(.type // "media")]"
+         else (.body | gsub("\n"; " ") | .[0:160]) end)
+      end'
     ;;
   *)
     sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
