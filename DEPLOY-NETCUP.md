@@ -148,7 +148,14 @@ has no live code until it restarts.
 ### After changing code
 
     # from the dev machine: rsync (see step 3 above), then on the server:
-    docker compose build jw-private && docker compose up -d
+    C="docker compose -f docker-compose.yml -f docker-compose.notifications.yml"
+    $C build jw-private
+    $C up -d jw-business   # one bot at a time: wait for "[Startup] Transcription"
+    $C up -d jw-private    # in its logs before the next (parallel syncs stall)
+    $C up -d kd-private
+
+Keep the notifications overlay on every `up`: the running bots were started
+with it, and a plain `docker compose up -d` recreates them without the API ports.
 
 ## Reading and sending WhatsApp
 
@@ -202,14 +209,23 @@ which would make `unread` useless. Loading straight into the collection leaves
 ## Monitoring
 
 Set `AI_GATEWAY_API_KEY` in `.env.shared` (all bots) or `.env.<name>` (one bot)
-to route Whisper through Vercel AI Gateway using `openai/whisper-1`. Requests use
-the gateway key's billing setup. Without this key, the bot uses `OPENAI_API_KEY`
-directly. Gateway errors never cause fallback to direct OpenAI. Recreate the
-affected container with `docker compose up -d <name>` after changing credentials.
+to transcribe through Vercel AI Gateway with `microsoft/mai-transcribe-2.5`
+(Dec 2026: beat `whisper-1` on a noisy German test clip, ~40% faster, $0.10/h
+vs $0.36/h; accepts ogg/opus, m4a, mp3). `TRANSCRIPTION_MODEL=openai/whisper-1`
+rolls back. Requests use the gateway key's billing setup. Without this key, the
+bot uses `OPENAI_API_KEY` directly with `whisper-1`. Gateway errors never cause
+fallback to direct OpenAI. Recreate the affected container with
+`docker compose up -d <name>` after changing credentials.
+
+Calling Azure directly is slower, not faster: measured Dec 2026 from the server,
+a 4s clip took 459ms via the gateway vs 567ms (swedencentral) and 623ms
+(northeurope) direct. The gateway's Frankfurt edge is 5ms away and keeps warm
+connections to Azure; a fresh direct TLS handshake alone costs ~100ms. Each
+transcribed voice note logs a `[Timing]` line (download / transcribe / reply).
 Vercel requests have a two-minute overall timeout and at most two retries.
 
-Whisper failures are returned as `Transcription failed: <error>` instead of being
-reported as unintelligible audio. After three consecutive connection failures
+Transcription failures are returned as `Transcription failed: <error>` instead of
+being reported as unintelligible audio. After three consecutive connection failures
 (including timeouts, counted after SDK retries), the bot exits with status 1.
 It waits 10 seconds to allow the error reply to send; Docker's
 `restart: unless-stopped` policy then restarts that instance. Successful

@@ -15,7 +15,7 @@ function getEnvBooleanWithDefault(key: string, defaultValue: boolean): boolean {
 const config: Config = {
   groupchatsEnabled: getEnvBooleanWithDefault('GROUPCHATS_ENABLED', false),
 
-  // Any value other than 'disabled' enables Whisper transcription.
+  // Any value other than 'disabled' enables transcription.
   transcriptionMode: process.env.TRANSCRIPTION_MODE,
 }
 

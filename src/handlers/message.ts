@@ -1,5 +1,5 @@
 /**
- * Message handler — transcribes incoming voice notes with Whisper.
+ * Message handler — transcribes incoming voice notes.
  *
  * Flow:
  * 1. Ignore messages older than bot startup
@@ -12,7 +12,7 @@
 import config from '../config.js'
 import * as cli from '../cli/ui.js'
 import { safeReply, chunkMessage } from '../utils.js'
-import { transcribeOpenAI } from '../providers/openai.js'
+import { transcribeOpenAI, warmTranscriptionConnection } from '../providers/openai.js'
 import { botReadyTimestamp } from '../index.js'
 import type { Message } from '../types.js'
 
@@ -61,6 +61,7 @@ async function handleIncomingMessage(message: Message): Promise<void> {
 }
 
 async function handle(message: Message, mark: (s: string) => void): Promise<void> {
+  const receivedAt = Date.now()
   mark('restore-id')
   restoreSerializedId(message)
 
@@ -91,14 +92,17 @@ async function handle(message: Message, mark: (s: string) => void): Promise<void
   }
 
   mark('downloadMedia')
+  if (message.type === 'ptt' || message.type === 'audio') warmTranscriptionConnection()
   const media = await message.downloadMedia()
   if (!media || !media.mimetype.startsWith('audio/')) return
+  const downloadedAt = Date.now()
 
   const audio = Buffer.from(media.data, 'base64')
   cli.print(`[Transcription] Transcribing ${(audio.length / 1024).toFixed(1)}KB audio...`)
 
   mark('transcribe')
   const { text, error } = await transcribeOpenAI(audio)
+  const transcribedAt = Date.now()
 
   if (error) {
     mark('transcription-error-reply')
@@ -116,6 +120,15 @@ async function handle(message: Message, mark: (s: string) => void): Promise<void
   for (const chunk of chunkMessage(`🎤 ${text}`)) {
     await safeReply(message, chunk)
   }
+  const repliedAt = Date.now()
+
+  // message.timestamp is the sender's send time in whole seconds.
+  const sinceSent = message.timestamp ? Math.round(receivedAt / 1000 - message.timestamp) : '?'
+  cli.print(
+    `[Timing] ${(audio.length / 1024).toFixed(1)}KB: download ${downloadedAt - receivedAt}ms, ` +
+      `transcribe ${transcribedAt - downloadedAt}ms, reply ${repliedAt - transcribedAt}ms, ` +
+      `total ${repliedAt - receivedAt}ms (arrived ~${sinceSent}s after sending)`,
+  )
 }
 
 export { handleIncomingMessage }

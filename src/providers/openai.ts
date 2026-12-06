@@ -51,6 +51,30 @@ function getClient(): OpenAI {
   return openaiClient
 }
 
+const DEFAULT_GATEWAY_MODEL = 'microsoft/mai-transcribe-2.5'
+
+/** Gateway model id; TRANSCRIPTION_MODEL overrides it (e.g. openai/whisper-1 to roll back). */
+export function gatewayTranscriptionModel(): string {
+  return process.env.TRANSCRIPTION_MODEL || DEFAULT_GATEWAY_MODEL
+}
+
+// Same origin as @ai-sdk/gateway's default base URL, so Node's fetch pool
+// hands the warmed connection to the transcription request.
+const GATEWAY_WARMUP_URL = 'https://ai-gateway.vercel.sh/v4/ai'
+
+/**
+ * Open the TLS connection to the gateway while the voice note is still
+ * downloading. Node's fetch drops idle connections after ~4s and voice notes
+ * arrive minutes apart, so each one otherwise pays a fresh handshake (~40-50ms
+ * from the Netcup box). Sends no key; the 404 it gets back does not matter.
+ */
+export function warmTranscriptionConnection(): void {
+  if (!process.env.AI_GATEWAY_API_KEY) return
+  fetch(GATEWAY_WARMUP_URL, { method: 'HEAD', signal: AbortSignal.timeout(5_000) })
+    .then(res => res.body?.cancel())
+    .catch(() => {})
+}
+
 /**
  * Use Vercel AI Gateway when configured, otherwise direct OpenAI Whisper.
  */
@@ -62,7 +86,7 @@ export async function transcribeOpenAI(audioBuffer: Buffer): Promise<Transcripti
     if (process.env.AI_GATEWAY_API_KEY) {
       const gateway = createGateway({ apiKey: process.env.AI_GATEWAY_API_KEY })
       const result = await transcribe({
-        model: gateway.transcriptionModel('openai/whisper-1'),
+        model: gateway.transcriptionModel(gatewayTranscriptionModel()),
         audio: audioBuffer,
         maxRetries: 2,
         abortSignal: AbortSignal.timeout(120_000),
@@ -84,8 +108,10 @@ export async function transcribeOpenAI(audioBuffer: Buffer): Promise<Transcripti
     }
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : String(error)
-    const provider = process.env.AI_GATEWAY_API_KEY ? 'Vercel AI Gateway' : 'OpenAI'
-    cli.print(`[${provider}] Whisper transcription failed: ${errorMessage}`)
+    const provider = process.env.AI_GATEWAY_API_KEY
+      ? `Vercel AI Gateway ${gatewayTranscriptionModel()}`
+      : 'OpenAI whisper-1'
+    cli.print(`[${provider}] Transcription failed: ${errorMessage}`)
     trackTranscriptionFailure(error)
     return {
       text: '',

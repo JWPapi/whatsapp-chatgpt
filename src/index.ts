@@ -5,6 +5,7 @@ import constants from './constants.js'
 import * as cli from './cli/ui.js'
 import { handleIncomingMessage } from './handlers/message.js'
 import { startNotificationServer } from './notification-server.js'
+import { gatewayTranscriptionModel } from './providers/openai.js'
 
 // Global error handlers to prevent crashes from whatsapp-web.js internal errors
 process.on('unhandledRejection', (reason: unknown) => {
@@ -101,13 +102,15 @@ const start = async (): Promise<void> => {
       cli.printOutro()
 
       if (process.env.AI_GATEWAY_API_KEY) {
-        cli.print('[Startup] Transcription (Whisper via Vercel AI Gateway) ready')
+        cli.print(
+          `[Startup] Transcription (${gatewayTranscriptionModel()} via Vercel AI Gateway) ready`,
+        )
       } else if (!process.env.OPENAI_API_KEY) {
         cli.print(
           '[Startup] WARNING: AI_GATEWAY_API_KEY and OPENAI_API_KEY missing; transcription will fail',
         )
       } else {
-        cli.print('[Startup] Transcription (Whisper) ready')
+        cli.print('[Startup] Transcription (OpenAI whisper-1) ready')
       }
 
       botReadyTimestamp = new Date()
