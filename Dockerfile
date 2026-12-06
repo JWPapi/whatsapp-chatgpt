@@ -39,6 +39,13 @@ RUN find /app/node_modules -path '*/whatsapp-web.js/src/Client.js' -exec \
 RUN find /app/node_modules -path '*/whatsapp-web.js/src/util/Injected/Store.js' -exec \
   sed -i "s/window.require('WAWebSetPushnameConnAction').setPushname/window.require('WAWebSetPushnameConnAction')?.setPushname/" {} \;
 
+# Patch whatsapp-web.js: WhatsApp Web 2.3000.1050xxx (Oct 2026) validates the
+# mimetype in downloadAndMaybeDecrypt. downloadMedia() doesn't pass one, so it
+# defaults to application/octet-stream and every voice note throws
+# "InvalidMediaFileType: Unexpected mimetype application/octet-stream for media type ptt".
+RUN find /app/node_modules -path '*/whatsapp-web.js/src/structures/Message.js' -exec \
+  sed -i "s/type: msg.type,/type: msg.type, mimetype: msg.mimetype,/" {} \;
+
 # Create directories with correct ownership
 RUN mkdir -p /app/.wwebjs_auth && chown -R botuser:botuser /app
 
