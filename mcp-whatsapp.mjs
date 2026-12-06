@@ -71,32 +71,76 @@ const tools = [
   {
     name: 'whatsapp_read',
     description:
-      'Read one conversation, oldest last, pulling older pages from WhatsApp on demand. Use to catch up on a thread or work out what someone is waiting on. Does not open the chat, so unread markers survive.',
+      'Read one conversation, oldest last, pulling older pages from WhatsApp on demand. Use to catch up on a thread or work out what someone is waiting on. Does not open the chat, so unread markers survive. Each line names its sender; set ids to also get <sender id> <message id>, which whatsapp_send needs to reply to or tag someone.',
     inputSchema: {
       type: 'object',
-      properties: { account, chatId, limit: { type: 'integer', default: 50, maximum: 500 } },
+      properties: {
+        account,
+        chatId,
+        limit: { type: 'integer', default: 50, maximum: 500 },
+        ids: { type: 'boolean', default: false, description: 'Also print each message\'s sender id and message id.' },
+      },
       required: ['chatId'],
     },
+    flags: a => (a.ids ? ['-i'] : []),
     run: a => ['read', a.chatId, String(a.limit ?? 50)],
   },
   {
     name: 'whatsapp_send',
     description:
-      'Send a WhatsApp message. Confirm the resolved contact name and exact text with the user before calling this — a sent message goes to a real person and cannot be recalled. Takes a chat id from whatsapp_find_chat, never a display name.',
+      'Send a WhatsApp message. Confirm the resolved contact name and exact text with the user before calling this — a sent message goes to a real person and cannot be recalled. Takes a chat id from whatsapp_find_chat, never a display name. In a group, address the person you are talking to: answer their message with replyTo, or tag them with mentions when there is no message of theirs to answer. Both ids come from whatsapp_read with ids: true.',
     inputSchema: {
       type: 'object',
-      properties: { account, chatId, text: { type: 'string' } },
+      properties: {
+        account,
+        chatId,
+        text: { type: 'string' },
+        replyTo: {
+          type: 'string',
+          description: 'Message id to quote, so this message shows as a reply to it. Must be from the same chat.',
+        },
+        mentions: {
+          type: 'array',
+          items: { type: 'string' },
+          description:
+            'Sender ids to tag, e.g. ["27105622511672@lid"]. The text must contain @<digits of the id> (here @27105622511672) where the tag should appear; WhatsApp shows it as the person\'s name.',
+        },
+      },
       required: ['chatId', 'text'],
     },
-    run: a => ['send', a.chatId, a.text],
+    run: a => [
+      'send',
+      ...(a.replyTo ? ['-r', a.replyTo] : []),
+      ...(a.mentions ?? []).flatMap(id => ['-m', id]),
+      a.chatId,
+      a.text,
+    ],
+  },
+  {
+    name: 'whatsapp_react',
+    description:
+      'React to a WhatsApp message with an emoji, like a long-press reaction. Takes the message id from whatsapp_read with ids: true. An empty emoji removes your reaction. Like a send, others see it, so only react when the user asked to.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        account,
+        messageId: { type: 'string', description: 'Message id from whatsapp_read with ids: true.' },
+        emoji: { type: 'string', description: 'One emoji, e.g. "😂". Empty string removes the reaction.' },
+      },
+      required: ['messageId', 'emoji'],
+    },
+    run: a => ['react', a.messageId, a.emoji],
   },
 ]
 
+const shellQuote = arg => `'${String(arg).replace(/'/g, `'\\''`)}'`
+
 const sh = args =>
   new Promise(resolve => {
-    // execFile, not a shell: message text goes across as one argv entry, so
-    // quotes, newlines and $ in a message can never be reinterpreted.
-    execFile('ssh', [SSH, WA, ...args], { timeout: 60_000, maxBuffer: 8 << 20 }, (err, out, e) =>
+    // No local shell, but ssh joins its arguments into one string that the
+    // remote shell parses again. Each argument is single-quoted for that shell,
+    // so spaces, quotes, newlines and $ in a message arrive as typed.
+    execFile('ssh', [SSH, WA, ...args.map(shellQuote)], { timeout: 60_000, maxBuffer: 8 << 20 }, (err, out, e) =>
       resolve(err ? `${out || ''}${e || err.message}`.trim() || 'command failed' : out.trim()),
     )
   })
@@ -120,7 +164,10 @@ const handle = async req => {
     const tool = tools.find(t => t.name === params?.name)
     if (!tool) throw new Error(`Unknown tool: ${params?.name}`)
     const args = params.arguments ?? {}
-    const flags = args.account && args.account !== 'jw-business' ? ['-a', args.account] : []
+    const flags = [
+      ...(args.account && args.account !== 'jw-business' ? ['-a', args.account] : []),
+      ...(tool.flags?.(args) ?? []),
+    ]
     const text = await sh([...flags, ...tool.run(args)])
     return { content: [{ type: 'text', text: text || '(no results)' }] }
   }

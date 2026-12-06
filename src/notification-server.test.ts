@@ -21,6 +21,7 @@ test('authenticated, scoped, persistent and duplicate-safe notification delivery
         searchMessages: async () => [],
         listChats: async () => [],
         chatMessages: async () => [],
+        react: async () => false,
         sendMessage: async id => {
           sent.push(id)
           if (fail) throw new Error('Connection lost')
@@ -98,6 +99,7 @@ test('search is authenticated, validated, and refuses a disconnected session', a
       getChats: async () => [],
       listChats: async () => [],
       chatMessages: async () => [],
+      react: async () => false,
       sendMessage: async () => ({ id: 'x' }),
       searchMessages: async (query, options) => {
         calls.push({ query, options })
@@ -162,7 +164,8 @@ test('search is authenticated, validated, and refuses a disconnected session', a
 test('send requires a resolved chat id and refuses a display name', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'wa-notifications-'))
   t.after(() => rm(directory, { recursive: true, force: true }))
-  const sent: Array<[string, string]> = []
+  const sent: Array<[string, string, object?]> = []
+  const reacted: Array<[string, string]> = []
 
   const server = createNotificationServer({
     client: {
@@ -174,8 +177,12 @@ test('send requires a resolved chat id and refuses a display name', async t => {
         ].filter(c => (unread ? c.unread > 0 : true)),
       searchMessages: async () => [],
       chatMessages: async ({ chatId }) => (chatId === '49111@c.us' ? [] : null),
-      sendMessage: async (id, text) => {
-        sent.push([id, text])
+      react: async (id, emoji) => {
+        reacted.push([id, emoji])
+        return !id.includes('GONE')
+      },
+      sendMessage: async (id, text, { sendSeen: _, ...options }) => {
+        sent.push(Object.keys(options).length ? [id, text, options] : [id, text])
         return { id: 'message-1' }
       },
     },
@@ -202,6 +209,33 @@ test('send requires a resolved chat id and refuses a display name', async t => {
   assert.equal((await post({ chatId: '49111@c.us', text: 'hello' })).status, 200)
   assert.deepEqual(sent, [['49111@c.us', 'hello']])
 
+  const group = '120363@g.us'
+  const quoted = `false_${group}_3EB0AA_27105@lid`
+  assert.equal(
+    (await post({ chatId: group, text: 'done', mentions: ['27105@lid'] })).status,
+    400,
+    'a mention without its @id in the text would not show as a tag',
+  )
+  assert.equal(
+    (await post({ chatId: '49111@c.us', text: 'done', replyTo: quoted })).status,
+    400,
+    'a reply must quote a message of the same chat',
+  )
+  const tagged = await post({ chatId: group, text: '@27105 done', replyTo: quoted, mentions: ['27105@lid'] })
+  assert.equal(tagged.status, 200)
+  assert.deepEqual(sent[1], [
+    group,
+    '@27105 done',
+    { quotedMessageId: quoted, ignoreQuoteErrors: false, mentions: ['27105@lid'] },
+  ])
+
+  const react = (body: unknown) =>
+    fetch(`${base}/react`, { method: 'POST', headers: auth, body: JSON.stringify(body) })
+  assert.equal((await react({ messageId: quoted, emoji: 'lol' })).status, 400, 'text is not a reaction')
+  assert.equal((await react({ messageId: quoted, emoji: '😂' })).status, 200)
+  assert.equal((await react({ messageId: `false_${group}_GONE_27105@lid`, emoji: '😂' })).status, 404)
+  assert.deepEqual(reacted[0], [quoted, '😂'])
+
   assert.equal(
     (await fetch(`${base}/send`, { method: 'POST', body: '{}' })).status,
     401,
@@ -224,6 +258,7 @@ test('messages 404s an unknown chat rather than returning an empty thread', asyn
       getChats: async () => [],
       listChats: async () => [],
       searchMessages: async () => [],
+      react: async () => false,
       // null means "no such chat"; [] means "a real chat with nothing in it".
       chatMessages: async ({ chatId }) => (chatId === '49111@c.us' ? [] : null),
       sendMessage: async () => ({ id: 'x' }),

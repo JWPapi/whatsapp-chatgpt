@@ -30,14 +30,28 @@ export type SearchHit = {
   fromMe: boolean
   type: string | null
   body: string | null
+  // Only /messages fills these: who wrote it (a group shows ids, not names),
+  // what it quotes and whom it tags.
+  fromName?: string | null
+  replyTo?: string | null
+  mentions?: string[]
+}
+
+type SendOptions = {
+  sendSeen: false
+  quotedMessageId?: string
+  mentions?: string[]
+  ignoreQuoteErrors?: false
 }
 
 type NotificationClient = {
   getChats(): Promise<Array<{ isGroup: boolean; name: string; id: { _serialized: string } }>>
-  sendMessage(chatId: string, text: string, options: { sendSeen: false }): Promise<unknown>
+  sendMessage(chatId: string, text: string, options: SendOptions): Promise<unknown>
   searchMessages(query: string, options: { limit: number; chatId?: string }): Promise<SearchHit[]>
   listChats(options: { limit: number; unread: boolean }): Promise<ChatSummary[]>
   chatMessages(options: { chatId: string; limit: number }): Promise<SearchHit[] | null>
+  // false when the message is not in this session.
+  react(messageId: string, emoji: string): Promise<boolean>
 }
 
 // No `page`: WhatsApp's own pagination overlaps — asking for page 1 of a
@@ -65,6 +79,27 @@ const sendSchema = z
     // contact up first, so an ambiguous "Kambiz" can never silently pick one.
     chatId: z.string().regex(/^[\w.-]+@(c\.us|g\.us|lid)$/),
     text: z.string().min(1).max(4000),
+    // Message id from /messages: the new message quotes it, as a reply does.
+    // The last part is the sender in a group and e.g. "out" in a direct chat.
+    replyTo: z
+      .string()
+      .regex(/^(true|false)_[\w.-]+@(c\.us|g\.us|lid)_[A-Za-z0-9]+(_[\w.@-]+)?$/)
+      .optional(),
+    // Sender ids from /messages. WhatsApp shows a tag only where the text
+    // carries "@<digits of the id>", so each one has to appear there.
+    mentions: z
+      .array(z.string().regex(/^\d+@(c\.us|lid)$/))
+      .max(10)
+      .optional(),
+  })
+  .strict()
+
+const reactSchema = z
+  .object({
+    // Message id from /messages, same shape as send's replyTo.
+    messageId: z.string().regex(/^(true|false)_[\w.-]+@(c\.us|g\.us|lid)_[A-Za-z0-9]+(_[\w.@-]+)?$/),
+    // One emoji; an empty string removes our reaction.
+    emoji: z.string().max(16).refine(e => e === '' || !/[\p{L}\p{N}\s]/u.test(e), 'not an emoji'),
   })
   .strict()
 
@@ -227,8 +262,28 @@ export function createNotificationServer(options: {
         if (!options.ready()) throw new HttpError(503, 'WhatsApp is disconnected')
         const parsed = sendSchema.safeParse(await readBody(req))
         if (!parsed.success) throw new HttpError(400, 'Invalid message')
-        await options.client.sendMessage(parsed.data.chatId, parsed.data.text, { sendSeen: false })
-        reply(200, { sent: true, chatId: parsed.data.chatId })
+        const { chatId, text, replyTo, mentions = [] } = parsed.data
+        if (replyTo && replyTo.split('_')[1] !== chatId)
+          throw new HttpError(400, 'replyTo is a message from another chat')
+        const untagged = mentions.find(id => !text.includes(`@${id.split('@')[0]}`))
+        if (untagged)
+          throw new HttpError(400, `Text must contain @${untagged.split('@')[0]} to mention ${untagged}`)
+        await options.client.sendMessage(chatId, text, {
+          sendSeen: false,
+          // Fail instead of quietly sending without the quote.
+          ...(replyTo ? { quotedMessageId: replyTo, ignoreQuoteErrors: false as const } : {}),
+          ...(mentions.length ? { mentions } : {}),
+        })
+        reply(200, { sent: true, chatId })
+        return
+      }
+      if (req.method === 'POST' && req.url === '/react') {
+        if (!options.ready()) throw new HttpError(503, 'WhatsApp is disconnected')
+        const parsed = reactSchema.safeParse(await readBody(req))
+        if (!parsed.success) throw new HttpError(400, 'Invalid reaction')
+        const { messageId, emoji } = parsed.data
+        if (!(await options.client.react(messageId, emoji))) throw new HttpError(404, 'No such message')
+        reply(200, { reacted: true, messageId, emoji })
         return
       }
       if (req.method === 'GET' && (req.url ?? '').startsWith('/search?')) {
@@ -353,9 +408,22 @@ export function startNotificationServer(client: Client, ready: () => boolean) {
             }
 
             const all = chat.msgs?.getModelsArray?.() ?? []
+            const serialized = (wid: any) => wid?._serialized ?? (typeof wid === 'string' ? wid : null)
+            // Address-book name first, then the name the sender set themselves.
+            const senderName = (m: any) => {
+              try {
+                const contact = m?.senderObj ?? store.Contact.get(serialized(m?.author) ?? '')
+                return contact?.name ?? contact?.pushname ?? m?.notifyName ?? contact?.verifiedName ?? null
+              } catch {
+                return m?.notifyName ?? null
+              }
+            }
             return all.slice(-n).map((m: any) => {
               const mid = m?.id ?? {}
               return {
+                fromName: mid.fromMe ? null : senderName(m),
+                replyTo: m?.quotedStanzaID ?? null,
+                mentions: (m?.mentionedJidList ?? []).map(serialized).filter(Boolean),
                 id: mid._serialized ?? mid.$1 ?? null,
                 ts: m?.t ?? null,
                 chat: chat.formattedTitle ?? chat.name ?? null,
@@ -369,6 +437,22 @@ export function startNotificationServer(client: Client, ready: () => boolean) {
           },
           chatId,
           limit,
+        )
+      },
+      // Same lookup as whatsapp-web.js's Message.react(), but reports whether
+      // the message was found instead of silently doing nothing.
+      react: async (messageId, emoji) => {
+        if (!client.pupPage) throw new Error('WhatsApp browser is unavailable')
+        return client.pupPage.evaluate(
+          async (id: string, reaction: string) => {
+            const store = (globalThis as any).Store
+            const msg = store.Msg.get(id) ?? (await store.Msg.getMessagesById([id]))?.messages?.[0]
+            if (!msg) return false
+            await store.sendReactionToMsg(msg, reaction)
+            return true
+          },
+          messageId,
+          emoji,
         )
       },
       // Reads the chat models directly for the same reason as searchMessages:
